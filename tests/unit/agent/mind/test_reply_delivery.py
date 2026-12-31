@@ -169,7 +169,8 @@ async def _run(rounds, anything, *, receipt=None, scope=_SCOPE, base=None):
 ])
 async def test_plain_final_uses_current_conversation_once(anything, sender, scope, adapter, session):
     mind, completion = await _run([text_result("答案是 42。")], anything, scope=scope)
-    sender.assert_awaited_once_with(adapter, scope, "答案是 42。", session_id=session, delivery_mode="auto", interim=False)
+    sender.assert_awaited_once_with(adapter, scope, "答案是 42。", session_id=session, delivery_mode="auto",
+                                    interim=False, reply_to_message_id="")
     assert mind.llm_calls == 1
     assert completion["reason"] == "completed"
     assert "delivery_status:sent" in completion["messages"][-1]["content"]

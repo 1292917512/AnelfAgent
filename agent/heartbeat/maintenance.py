@@ -1,16 +1,16 @@
-"""心跳维护流水线：分段处理维护工作，独立的记忆捕获等待期间响应来信。
+"""心跳维护流水线。对独立维护步骤的等待与主循环的消息交接分离。
 
-模型看到：原有维护、捕获与画像结果，待办消息可在捕获等待期间先得到处理。
-Token：不增加模型调用，不重跑已完成阶段。
-缓存：不改变稳定提示词；捕获检查点独立于主对话，调度回调不持有捕获锁。
+模型看到：画像与关系从单独的材料中提取，主对话独立接收新消息。
+Token：无额外调度模型调用，交接后从维护进度继续。
+缓存：维护的材料和阶段状态不进入主对话前缀。
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional, TypeVar
 
 from core.log import log
 
@@ -21,43 +21,47 @@ if TYPE_CHECKING:
 
     from .engine import HeartbeatEngine
 
+_T = TypeVar("_T")
+
 
 @dataclass(frozen=True, slots=True)
 class MaintenanceWindow:
-    """主 worker 负责响应来信，独立的捕获任务只在检查点等待主工作。"""
+    """主 worker 串行处理来信，独立的维护工作只在无锁的阶段边界等待。"""
 
     pending: asyncio.Event
     checkpoint: Callable[[], Awaitable[None]]
 
-    async def capture(self, memory: MemoryHost) -> None:
-        """保持单个捕获在途。回复期间允许当前步骤提交，释放会话锁后暂停后续步骤。"""
-        from agent.memory.auto_capture import run_auto_capture
-
+    async def run(self, job: Callable[[asyncio.Event], Coroutine[Any, Any, _T]], *, name: str) -> _T:
+        """同一时间只运行一项独立维护。关停时回收子任务，不让其越过宿主生命周期。"""
         resume = asyncio.Event()
         resume.set()
-
-        async def wait_for_resume() -> None:
-            await resume.wait()
-
-        capture = asyncio.create_task(
-            run_auto_capture(memory, checkpoint=wait_for_resume, should_yield=lambda: not resume.is_set()),
-            name="heartbeat.capture",
-        )
+        worker = asyncio.create_task(job(resume), name=name)
         wake = asyncio.create_task(self.pending.wait())
         try:
-            while not capture.done():
-                await asyncio.wait((capture, wake), return_when=asyncio.FIRST_COMPLETED)
-                if capture.done():
+            while not worker.done():
+                await asyncio.wait((worker, wake), return_when=asyncio.FIRST_COMPLETED)
+                if worker.done():
                     break
                 resume.clear()
                 await self.checkpoint()
                 resume.set()
                 wake = asyncio.create_task(self.pending.wait())
-            await capture
+            return await worker
         finally:
             wake.cancel()
-            capture.cancel()
-            await asyncio.gather(wake, capture, return_exceptions=True)
+            worker.cancel()
+            await asyncio.gather(wake, worker, return_exceptions=True)
+
+    async def capture(self, memory: MemoryHost) -> None:
+        from agent.memory.auto_capture import run_auto_capture
+
+        async def capture(resume: asyncio.Event) -> None:
+            async def checkpoint() -> None:
+                await resume.wait()
+
+            await run_auto_capture(memory, checkpoint=checkpoint, should_yield=lambda: not resume.is_set())
+
+        await self.run(capture, name="heartbeat.capture")
 
 
 async def run_maintenance(
@@ -194,7 +198,10 @@ async def run_maintenance(
 
     # 过期日期便签归档：提炼进长期记忆（自动同步 cognee）后删除文件
     try:
-        await engine._archive_expired_events()
+        if maintenance is None:
+            await engine._archive_expired_events()
+        else:
+            await maintenance.run(engine._archive_expired_events, name="heartbeat.archive")
     except Exception as e:
         log(f"日期便签归档失败: {e}", "DEBUG", tag="心跳")
 
@@ -244,18 +251,36 @@ async def run_maintenance(
 
     entity = await engine._pop_analysis_entity()
     if entity:
+        from agent.memory.access import CapturePaused
+        from agent.storage.profile_store import ProfileConflict
+
+        from .analysis import analyze_entity
+
+        async def analyze(resume: asyncio.Event | None = None) -> bool:
+            return await analyze_entity(
+                entity, engine.everything_data, engine.memory.memory_store,
+                minimum=engine.config.min_conversations_for_analysis, limit=engine.mind.conversation_data.max_size,
+                resume=resume,
+            )
+
+        key = (entity.group_id or 0, entity.uid or 0, entity.adapter_key or "")
         try:
-            result = await engine._run_entity_analysis(entity)
+            result = await maintenance.run(analyze, name="heartbeat.analysis") if maintenance else await analyze()
+        except asyncio.CancelledError:
+            engine.mind.pfc.requeue_analysis(*key)
+            raise
+        except (ProfileConflict, CapturePaused):
+            log("画像基线或对话材料已变化，等待重新分析", "DEBUG", tag="心跳")
+            result = False
         except Exception as exc:
-            result = None
+            result = False
             log(f"实体画像分析异常: {entity.get_entity_desc()} -> {exc}", "WARNING", tag="心跳")
-        if result is None:
+        if not result:
             # 分析未执行（对话不足/失败）：有限次重入队，超过上限放弃并显式记录
-            key = (entity.group_id or 0, entity.uid or 0, entity.adapter_key or "")
             attempts = engine._analysis_attempts.get(key, 0) + 1
             if attempts < engine._MAX_ANALYSIS_ATTEMPTS:
                 engine._analysis_attempts[key] = attempts
-                engine.mind.pfc.requeue_analysis(key[0], key[1], key[2])
+                engine.mind.pfc.requeue_analysis(*key)
                 log(f"实体画像分析推迟重试（第 {attempts} 次）: {entity.get_entity_desc()}", "DEBUG", tag="心跳")
             else:
                 engine._analysis_attempts.pop(key, None)
@@ -263,7 +288,7 @@ async def run_maintenance(
                     f"实体画像分析连续 {attempts} 次未执行，放弃: {entity.get_entity_desc()}", "WARNING", tag="心跳"
                 )
         else:
-            engine._analysis_attempts.pop((entity.group_id or 0, entity.uid or 0, entity.adapter_key or ""), None)
+            engine._analysis_attempts.pop(key, None)
 
     await boundary()
 

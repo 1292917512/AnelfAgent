@@ -139,7 +139,7 @@ async def _handle_tool_round(
         log(
             f"本轮工具调用全部失败 (轮次 {state.iteration + 1}, "
             f"连续 {state.consecutive_tool_errors} 轮): {detail}",
-            "WARNING", tag="思维",
+            "DEBUG" if failures.reported else "WARNING", tag="思维",
         )
     else:
         state.consecutive_tool_errors = 0

@@ -126,6 +126,13 @@ def _named_calls(*names: str) -> list[ToolCall]:
 
 
 class TestCollectRoundErrorBriefs:
+    def test_already_reported_errors_still_count_but_unreported_failures_keep_their_warning(self) -> None:
+        failure = '{"error":"invalid message","diagnostic":{"call_id":"call"}}'
+        batch = _round_failures(_chain(failure), _named_calls("send_message"))
+        assert batch.all_failed and batch.reported and batch.briefs == ["send_message: invalid message"]
+        mixed = _round_failures(_chain(failure, '{"error":"denied"}'), _calls(2))
+        assert mixed.all_failed and not mixed.reported
+
     def test_partial_execution_is_not_a_failed_round(self) -> None:
         receipt = '{"outcome":"incomplete","call_counts":{"ok":1},"error":"assert after write"}'
         failures = _round_failures(_chain(receipt), _named_calls("run_python"))

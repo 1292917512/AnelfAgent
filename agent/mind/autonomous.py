@@ -1,7 +1,7 @@
 """自主决策系统：AI 自行决定回复/反思/主动行动。
 
-模型可见：动态态势只按真实自我反思的执行历史计时，不因时间经过建议反思。
-Token：不新增上下文通道，减少重复反思调用。
+模型可见：动态态势只按真实自我反思的执行历史计时；自动画像由后台维护，不列为决策待办。
+Token：不新增上下文通道，减少重复建档与反思调用。
 缓存：信息仅在本次态势消息，不修改稳定前缀。
 """
 
@@ -113,7 +113,6 @@ class SituationContext:
 
     pending_messages: List[PendingMessage] = field(default_factory=list)
     pending_tasks: List[MindTask] = field(default_factory=list)
-    pending_profile_count: int = 0
     recent_memories: List[str] = field(default_factory=list)
     last_reflect_time: float = 0.0
     current_time: float = field(default_factory=time.time)
@@ -166,12 +165,6 @@ class SituationContext:
             lines.append(f"[待处理任务] {len(self.pending_tasks)} 个：")
             for t in self.pending_tasks:
                 lines.append(f"  - [{t.task_type.value}] {t.preview[:80]}")
-
-        if self.pending_profile_count > 0:
-            if hours < 0.5:
-                lines.append(f"[待整理画像] {self.pending_profile_count} 个实体等待画像分析（距上次反思太近，稍后再做）")
-            else:
-                lines.append(f"[待整理画像] {self.pending_profile_count} 个实体等待画像分析（心跳时执行 reflect）")
 
         if self.recent_memories:
             lines.append(f"[近期记忆] {len(self.recent_memories)} 条：")

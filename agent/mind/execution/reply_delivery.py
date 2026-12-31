@@ -183,17 +183,17 @@ async def deliver_reply(
 
         if await input_revised(ctx, state):
             return ReplyDelivery(scope, "skipped", "审核期间收到新的输入或修订，正文未发送", interim)
-        options: dict[str, str] = {}
+        origin = ""
         if anchored:
             trace = request_trace()
-            origin = trace.get("message_id") if trace.get("scope") == scope else None
+            origin = trace.get("message_id", "") if trace.get("scope") == scope else ""
             ids = getattr(getattr(ctx, "anything", None), "_reply_input_ids", ())
             if not origin or len(ids) > 1:
                 return ReplyDelivery(scope, "failed", "缺少唯一来信，请核实后用 reply_to_message_id 指定原消息")
-            options["reply_to_message_id"] = origin
         try:
             result = await send_text_to_channel(
-                adapter, scope, content, session_id=session, delivery_mode="auto", interim=interim, **options,
+                adapter, scope, content, session_id=session, delivery_mode="auto", interim=interim,
+                reply_to_message_id=origin,
             )
         except asyncio.CancelledError:
             state.partial_tool_abort = True

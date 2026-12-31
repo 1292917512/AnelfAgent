@@ -44,12 +44,3 @@ class CaptureSource(Protocol):
         self, *, scope_type: str, scope_id: str, limit: int = 100,
         before_id: int | None = None, after_id: int | None = None, for_memory: bool = False,
     ) -> list[dict[str, Any]]: ...
-
-
-class RelationHost(Protocol):
-    @property
-    def memory_store(self) -> MemoryStore | None: ...
-
-    async def reflect(
-        self, messages: list[dict[str, Any]], *, options: dict[str, Any] | None = None,
-    ) -> str: ...

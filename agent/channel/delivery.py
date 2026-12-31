@@ -18,6 +18,7 @@ from core.log import log
 from core.tags import etag_all, tag_label
 from core.tool_results import tool_result_status
 
+from .references import reference_row_id, reply_reference
 from .schemas import SegmentType, SendResponse, SendSegment
 
 DeliveryMode = Literal["internal", "channel", "auto", "event", "silent"]
@@ -145,8 +146,16 @@ class _DeliveryCapture:
     waiting: frozenset[int] = frozenset()
 
 
+@dataclass(frozen=True, slots=True)
+class _DeliveryView:
+    """每次模型请求单独发布视图，旧请求派生的发送任务不能读取后来才展示的原文。"""
+
+    current: dict[str, dict[int, str]]
+    references: dict[str, dict[int, str]]
+
+
 _capture: ContextVar[_DeliveryCapture | None] = ContextVar("delivery_capture", default=None)
-_observed_inputs: ContextVar[dict[str, dict[int, str]] | None] = ContextVar("delivery_inputs", default=None)
+_observed_inputs: ContextVar[_DeliveryView | None] = ContextVar("delivery_inputs", default=None)
 
 
 @contextmanager
@@ -154,7 +163,7 @@ def capture_deliveries(scope: str, *, acknowledge: Acknowledge | None = None) ->
     """隔离一轮执行的回执；嵌套执行与结束后迟到的后台发送不污染父轮。"""
     capture = _DeliveryCapture(scope, acknowledge=acknowledge)
     token = _capture.set(capture)
-    input_token = _observed_inputs.set({})
+    input_token = _observed_inputs.set(None)
     try:
         yield
     finally:
@@ -176,17 +185,32 @@ def observe_delivery_context(messages: Sequence[Mapping[str, object]]) -> None:
         scope, row_id = source.get("scope"), source.get("id")
         if source.get("role") == "user" and isinstance(scope, str) and isinstance(row_id, int) and row_id > 0:
             observed.setdefault(scope, {})[row_id] = str(source.get("message_id") or "")
-    _observed_inputs.set(observed)
+    # 下一轮可能只展示进度。保留可显式引用的原文，不扩大无引用发送的结算范围。
+    previous = _observed_inputs.get()
+    references = previous.references.copy() if previous else {}
+    for scope, rows in observed.items():
+        if visible := {key: mid for key, mid in rows.items() if mid}:
+            references[scope] = references.get(scope, {}) | visible
+    _observed_inputs.set(_DeliveryView(observed, references))
+
+
+def displayed_references(scope: str) -> Mapping[int, str]:
+    """当前执行读到过的目标会话原文。摘要、预览和其他执行的来信不在其中。"""
+    capture, view = _capture.get(), _observed_inputs.get()
+    return view.references.get(scope, {}) if capture and capture.active and view else {}
 
 
 def delivery_inputs(scope: str, *, reply_to_message_id: str = "") -> frozenset[int]:
     """冻结发起发送时可见的原文。指定引用只确认唯一匹配项，其他话题继续排队。"""
-    capture, observed = _capture.get(), _observed_inputs.get()
-    if not capture or not capture.active or not observed:
-        return frozenset()
-    rows = observed.get(scope, {})
     if not reply_to_message_id:
-        return frozenset(rows)
+        capture, view = _capture.get(), _observed_inputs.get()
+        return frozenset(view.current.get(scope, {})) if capture and capture.active and view else frozenset()
+    rows = displayed_references(scope)
+    if selected := reference_row_id(reply_to_message_id):
+        native = rows.get(selected)
+        if native and reply_reference(selected, native) == reply_to_message_id:
+            return frozenset({selected})
+        return frozenset()
     matches = frozenset(row_id for row_id, message_id in rows.items() if message_id == reply_to_message_id)
     return matches if len(matches) == 1 else frozenset()
 

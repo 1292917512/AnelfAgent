@@ -366,9 +366,7 @@ class MindDriver:
             raise
         except Exception as exc:
             log(f"主思维工作异常 [{work}]: {exc}", "WARNING", tag="思维")
-            if work in ("cycle", "heartbeat") and (
-                self._mind.pfc.has_pending_tasks() or self._mind.pfc.pending_analysis
-            ):
+            if work in ("cycle", "heartbeat") and self._mind.pfc.has_pending_tasks():
                 self._mind._schedule_next_cycle("主周期异常后仍有待办", backoff=True)
         finally:
             self._running = False
@@ -439,7 +437,7 @@ class MindDriver:
             raise
         except Exception as exc:
             log(f"维护让路期间用户周期异常: {exc}", "WARNING", tag="思维")
-            if self._mind.pfc.has_pending_tasks() or self._mind.pfc.pending_analysis:
+            if self._mind.pfc.has_pending_tasks():
                 self._mind._schedule_next_cycle("用户周期异常后仍有待办", backoff=True)
         finally:
             self._current_work = previous

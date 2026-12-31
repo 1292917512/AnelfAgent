@@ -97,7 +97,7 @@ def _snapshot(
         return SituationContext(pending_messages=resumes, is_heartbeat=is_heartbeat), "resume"
     return SituationContext(
         pending_messages=pending, pending_tasks=mind.pfc.peek_general_tasks(),
-        pending_profile_count=len(mind.pfc.pending_analysis), is_heartbeat=is_heartbeat,
+        is_heartbeat=is_heartbeat,
     ), "decide"
 
 
@@ -144,7 +144,7 @@ async def _prepare_decisions(mind: "Mind", situation: SituationContext) -> List[
     """只读取态势与模型建议，不领取待办，不执行决策。"""
     situation.active_goals = await active_goal_lines()
     if (not situation.is_heartbeat and situation.pending_messages and not situation.pending_tasks
-            and not situation.pending_profile_count and not situation.active_goals):
+            and not situation.active_goals):
         return _replies(situation.pending_messages)
 
     await gather_situation(mind, situation)

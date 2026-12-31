@@ -34,13 +34,10 @@ import time
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
-from agent.llm.response_parsing import clean_internal_output
-from agent.memory.memory_types import MemoryType
-from agent.memory.self_profile import PROFILE_MEMORY_IMPORTANCE
-from agent.mind.recall import coordinator
+from agent.llm.reasoning import effort_field
 from agent.task import history as task_history
 from agent.task.executor import TaskExecutor
-from agent.task.model import TaskDefinition, TaskResult
+from agent.task.model import TaskDefinition
 from agent.task.reflection import SELF_REFLECTION_TASK, reflection_cooldown_reason
 from agent.task.registry import TaskRegistry
 from core.config import ConfigValueType, register_configs_safe
@@ -62,6 +59,12 @@ if TYPE_CHECKING:
 
 _SWEEP_CONFIGS = {
     "heartbeat/maintenance": {
+        "heartbeat_analysis_reasoning_effort": {
+            "title": "画像与关系维护思考等级",
+            "description": "只用于心跳的画像更新和关系提取，留空跟随记忆轻量任务。主对话和自主决策不受影响。",
+            "default": "low",
+            **effort_field(model_key="memory_light_model"),
+        },
         "conversation_empty_sweep_interval_seconds": {
             "description": (
                 "空会话清理间隔（秒）：清除从未收到过用户消息的会话记录"
@@ -108,33 +111,6 @@ def _format_interval(seconds: int) -> str:
     if seconds >= 60:
         return f"{seconds // 60} 分钟"
     return f"{seconds} 秒"
-
-
-_ENTITY_ANALYSIS_PROMPT = (
-    "请对 {entity} 进行画像分析并输出结构化 Markdown 总结。\n\n"
-    "## 分析要求\n"
-    "1. 仔细阅读对话历史和已有画像（如有），提取关键信息\n"
-    "2. 可使用工具辅助分析（recall 检索相关记忆、get_conversation 查看完整对话）\n"
-    "3. **增量更新**：保留已有画像中仍然准确的信息，补充新发现，修正过时内容\n"
-    "4. 输出将覆盖旧画像，务必确保完整性——不要遗漏旧画像中仍有效的信息\n\n"
-    "## 用户画像模板（当 {entity} 为用户时使用）\n"
-    "```\n"
-    "## 基本信息\n- 名称/昵称：（从对话中提取的称呼）\n- 身份标识：{entity}\n"
-    "## 性格印象\n（说话风格、性格特点、行为模式）\n"
-    "## 兴趣爱好\n（话题偏好、关注领域）\n"
-    "## 关系与互动风格\n（与我的关系、互动特点、称呼习惯；具体的人物关系事实由关系图谱维护，"
-    "此处只写互动风格，不罗列关系清单）\n"
-    "## 重要事件\n（值得记住的对话内容、承诺、约定）\n"
-    "## 注意事项\n（需要特别留意的偏好或禁忌）\n```\n\n"
-    "## 群组画像模板（当 {entity} 为群组时使用）\n"
-    "```\n"
-    "## 群组概况\n- 群组标识：{entity}\n- 群组定位/主题：\n"
-    "## 活跃成员\n（列出主要成员及其特点）\n"
-    "## 群组氛围\n（交流风格、群内文化）\n"
-    "## 重要事件\n（群内发生的关键事件）\n"
-    "## 注意事项\n（群规、敏感话题等）\n```\n\n"
-    "完成工具操作后，直接输出画像内容（纯 Markdown，不要包裹在代码块中）。"
-)
 
 
 # 每次心跳维护最多归档的过期便签数（避免阻塞心跳）
@@ -969,7 +945,7 @@ class HeartbeatEngine:
     # 过期日期便签归档
     # ------------------------------------------------------------------
 
-    async def _archive_expired_events(self) -> None:
+    async def _archive_expired_events(self, resume: asyncio.Event | None = None) -> None:
         """归档超过保留期的 events 日期便签。
 
         每个过期文件：先经 LLM 提炼长期价值要点写入数据库长期记忆
@@ -987,6 +963,8 @@ class HeartbeatEngine:
         start = next((i for i, note in enumerate(expired) if note.date > self._event_archive_after), 0)
         distill = get_config_bool("notes_events_distill_enabled", True)
         for note in (expired[start:] + expired[:start])[:_ARCHIVE_MAX_PER_TICK]:
+            if resume is not None:
+                await resume.wait()
             self._event_archive_after = note.date
             try:
                 if not await archive_event_note(note, self.memory, distill=distill):
@@ -1015,135 +993,12 @@ class HeartbeatEngine:
         except Exception as exc:
             log(f"文件索引同步失败: {exc}", "DEBUG", tag="心跳")
 
-    async def _run_entity_analysis(self, entity: "EntityData") -> Optional[TaskResult]:
-        """内置实体画像分析。"""
-        from agent.messages import MessageAssistant
-
-        desc = entity.get_entity_desc()
-        log(f"实体画像分析: {desc}", tag="心跳")
-
-        min_conv = self.config.min_conversations_for_analysis
-        conversation = await self.mind.conversation_data.get_conversation_record_by_everything(entity)
-        if len(conversation) < min_conv:
-            log(f"对话不足: {desc} ({len(conversation)}/{min_conv})", tag="心跳")
-            return None
-
-        prompt = _ENTITY_ANALYSIS_PROMPT.replace("{entity}", desc)
-
-        # 仅用户实体需要额外拉取其私聊对话；群组实体无 uid，避免对不存在的 user 0 查询
-        combined = conversation
-        if entity.uid:
-            user_query_entity = MessageAssistant(uid=entity.uid, adapter_key=entity.adapter_key)
-            user_conv = await self.mind.conversation_data.get_conversation_record_by_everything(user_query_entity)
-            combined = conversation + user_conv
-
-        alias_convs = await self._collect_alias_conversations(entity)
-        if alias_convs:
-            combined = combined + alias_convs
-
-        from core.config import get_config_bool
-
-        base_messages = await coordinator.prepare_recollection(
-            self.mind,
-            combined,
-            lean=get_config_bool("task_lean_context", True),
-        )
-        from agent.memory.profiles import ProfileWriter
-
-        writer = ProfileWriter(self.everything_data, self.memory.memory_store)
-        scope_type, scope_id = entity.identity_parts
-        baseline = await writer.read(scope_type, scope_id)
-        analyzed_count = entity.personality.get("conv_update_num", 0)
-        analysis_messages = list(base_messages)
-        if baseline["personality"]:
-            analysis_messages.append({"role": "user", "content": baseline["personality"]})
-        analysis_messages.append(
-            {
-                "role": "user",
-                "content": f"[系统任务 - entity_analysis]\n{prompt}",
-            }
-        )
-
-        from core.activity import activity_owner
-        with activity_owner(kind="heartbeat", label="画像维护"):
-            raw = await self.mind.reflect(analysis_messages)
-        content = clean_internal_output(raw)
-        if not content:
-            return None
-
-        from agent.storage.profile_store import ProfileConflict
-
-        try:
-            result = await writer.write(
-                scope_type, scope_id, content, expected_revision=baseline["revision"],
-                actor="heartbeat_profile", reason="根据会话材料更新实体画像",
-            )
-        except ProfileConflict:
-            log(f"画像分析基线已变化，等待重新分析: {desc}", "DEBUG", tag="心跳")
-            return None
-        if not result.synced:
-            log(f"画像已提交，镜像等待恢复: {desc}", "WARNING", tag="心跳")
-        entity.personality["conv_update_num"] = max(0, entity.personality.get("conv_update_num", 0) - analyzed_count)
-        await self.everything_data.save_entity_counters(entity)
-        source = f"entity_{baseline['scope_id']}"
-        scope_tag = f"{baseline['scope_type']}:{baseline['scope_id']}"
-
-        # 关系抽取：复用同一份对话材料提炼结构化关系事实（失败不影响画像产出）
-        if self.memory.memory_store:
-            try:
-                from agent.memory.graph.extract import extract_and_store_relations
-
-                added = await extract_and_store_relations(self.mind, entity, combined)
-                if added:
-                    hb_log.append_entry(f"[relation_extract] {desc}: +{added} 条关系")
-            except Exception as exc:
-                log(f"关系抽取失败: {desc} -> {exc}", "DEBUG", tag="心跳")
-
-        hb_log.append_entry(f"[entity_analysis] {desc}: {content[:100]}")
-        return TaskResult(
-            task_name="entity_analysis",
-            content=content,
-            memory_type=MemoryType.ENTITY,
-            source=source,
-            tags=[scope_tag],
-            importance=PROFILE_MEMORY_IMPORTANCE,
-        )
-
     async def _pop_analysis_entity(self) -> Optional["EntityData"]:
         try:
             return await self.mind.pfc.pop_analysis_task()
         except Exception as exc:
             log(f"弹出画像分析实体失败: {exc}", "WARNING", tag="心跳")
             return None
-
-    async def _collect_alias_conversations(self, entity: "EntityData") -> List[Dict[str, Any]]:
-        """收集所有 alias 关联身份的对话记录。"""
-        try:
-            from agent.messages import MessageAssistant, MessageAssistantGroup
-
-            sqlite = self.everything_data.router.sqlite
-            scope_type, scope_id = entity.identity_parts
-            primary = await sqlite.resolve_alias(scope_type, scope_id)
-            p_type, p_id = primary if primary else (scope_type, scope_id)
-            aliases = await sqlite.get_aliases_for_primary(p_type, p_id)
-            all_ids = [(p_type, p_id)] + [(a["scope_type"], a["scope_id"]) for a in aliases]
-            current = (scope_type, scope_id)
-            extra: List[Dict[str, Any]] = []
-            for id_type, id_id in all_ids:
-                if (id_type, id_id) == current:
-                    continue
-                # id_id 已是含 adapter 前缀的 scope_id；以裸 adapter 构造使 scope_id 原样命中
-                # 群组身份用 MessageAssistantGroup（携带 group_id 字段），用户用 MessageAssistant
-                alias_entity = (
-                    MessageAssistantGroup(group_id=id_id) if id_type == "group" else MessageAssistant(uid=id_id)
-                )
-                conv = await self.mind.conversation_data.get_conversation_record_by_everything(alias_entity)
-                if conv:
-                    extra.extend(conv)
-            return extra
-        except Exception as exc:
-            log(f"alias 对话收集失败: {exc}", "WARNING", tag="心跳")
-            return []
 
     def _is_scheduled_now(self, times: List[str], last_good_ts: float) -> bool:
         """检查是否存在已到期且未被执行覆盖的调度时刻（occurrence 锚点判定）。

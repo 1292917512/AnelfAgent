@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Dict, List, NamedTuple, Optional
 
+from agent.channel.references import project_conversation
 from agent.config import get_mind_config
 from agent.context.ports import PFCView, ToolContextView
 from agent.context.preparation import ContextPreparation
@@ -566,6 +567,7 @@ channel_id 和 target_id 取当前请求的频道与会话标签，群聊目标�
             )
             log(f"对话历史: {len(conversation_list)} 条 (窗口上限 {max_size})", "DEBUG", tag="PFC")
 
+        conversation_list = [project_conversation(m) for m in conversation_list]
         # 会话令牌：为历史消息包裹可信标记（防 prompt 注入伪造历史）
         try:
             from agent.security.session_token import current_token, wrap_history_content

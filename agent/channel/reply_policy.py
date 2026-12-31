@@ -11,6 +11,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from core.log import log
+
 if TYPE_CHECKING:
     from agent.channel.manager import ChannelManager
     from agent.memory.recall_policy import RecallPolicy
@@ -37,6 +39,25 @@ class ReplyPolicy:
     handoff_to_events: Callable[[Sequence[ReplyToolResult]], bool] | None = None
     # 邮件线程、按原消息结算的请求等只可向唯一来信自动提交最终正文。
     reply_to_origin: bool = False
+    # 省略引用会改变投递语义的频道声明跨会话规则。回调只读本地状态，不发起请求。
+    cross_reply_hint: Callable[[str], str] | None = None
+    # 由频道区分须按目标会话核对的平台 ID 与其自有的事件、引用索引等协议标识。
+    verify_reply_id: Callable[[str], bool] | None = None
+
+    def cross_guidance(self, scope: str) -> str:
+        """频道只提供本地投递条件，提示不可用时仍保留显式选取原文的约定。"""
+        if self.cross_reply_hint is None:
+            return ""
+        try:
+            return self.cross_reply_hint(scope)
+        except Exception as exc:
+            log(f"读取跨会话回复条件失败 ({scope}): {exc}", "DEBUG", tag="通道")
+            return "跨会话回复请用 reply_to_message_id 选择原文。"
+
+    @classmethod
+    def from_channel(cls, channel: object) -> ReplyPolicy:
+        policy = getattr(channel, "reply_policy", None)
+        return policy if isinstance(policy, cls) else cls()
 
 
 def get_reply_policy(adapter_key: str, manager: ChannelManager | None = None) -> ReplyPolicy:
@@ -52,5 +73,4 @@ def get_reply_policy(adapter_key: str, manager: ChannelManager | None = None) ->
     channel = manager.get(adapter_key)
     if channel is None or getattr(channel, "status", None) != ChannelStatus.RUNNING:
         return ReplyPolicy()
-    policy = getattr(channel, "reply_policy", None)
-    return policy if isinstance(policy, ReplyPolicy) else ReplyPolicy()
+    return ReplyPolicy.from_channel(channel)

@@ -411,7 +411,7 @@ async def test_close_cancels_inflight_tick_waiters() -> None:
 
 
 @pytest.mark.parametrize("heartbeat", [False, True])
-@pytest.mark.parametrize("pending", ["message", "general", "analysis"])
+@pytest.mark.parametrize("pending", ["message", "general"])
 async def test_failed_cycle_recovers_pending_work(
     monkeypatch: pytest.MonkeyPatch, heartbeat: bool, pending: str, decision_clock: list[float],
 ) -> None:
@@ -421,10 +421,8 @@ async def test_failed_cycle_recovers_pending_work(
     scope = build_entity_scope("user", "test", "u1")
     if pending == "message":
         mind.pfc.pending_user.append(scope)
-    elif pending == "general":
-        mind.pfc.add_general_task(MindTask(task_type=TaskType.SELF_TASK, preview="backup"))
     else:
-        mind.pfc.pending_analysis.append((0, "u1", "test"))
+        mind.pfc.add_general_task(MindTask(task_type=TaskType.SELF_TASK, preview="backup"))
     recovered = asyncio.Event()
 
     async def _cycle(*, is_heartbeat: bool) -> None:
@@ -432,10 +430,8 @@ async def test_failed_cycle_recovers_pending_work(
             raise RuntimeError("temporary failure before consuming work")
         if pending == "message":
             assert mind.pfc.pending_user.popleft() == scope
-        elif pending == "general":
-            assert mind.pfc.clear_general_tasks() == 1
         else:
-            assert mind.pfc.pending_analysis.popleft() == (0, "u1", "test")
+            assert mind.pfc.clear_general_tasks() == 1
         recovered.set()
 
     mind._autonomous_cycle = AsyncMock(side_effect=_cycle)
@@ -449,6 +445,37 @@ async def test_failed_cycle_recovers_pending_work(
         assert mind._autonomous_cycle.await_count == 2
         mind._autonomous_cycle.assert_awaited_with(is_heartbeat=False)
         assert not mind.pfc.has_pending_tasks() and not mind.pfc.pending_analysis
+    finally:
+        await mind.driver.close()
+
+
+async def test_first_contact_is_maintained_once_without_retrying_user_thought(monkeypatch):
+    from agent.messages import EntityData, MessageGroupUser
+
+    mind = _fake_mind()
+    entity = EntityData(uid="u1", group_id="room", adapter_key="test")
+    mind.pfc.everything_data.get_anything = AsyncMock(return_value=entity)
+    monkeypatch.setattr(mind.pfc, "_persist_add", Mock())
+    monkeypatch.setattr(mind.pfc, "_persist_remove", Mock())
+    msg = MessageGroupUser(uid="u1", group_id="room", adapter_key="test", text_content="你好")
+
+    async def maintain(**kwargs):
+        assert await mind.pfc.pop_analysis_task() is entity
+        entity.acknowledge_analysis(entity.conversation_count)
+        return []
+
+    try:
+        await mind.pfc._handle_user_message(msg)
+        assert len(mind.pfc.pending_analysis) == 1 and not mind.pfc.peek_general_tasks()
+        mind._autonomous_cycle.side_effect = RuntimeError("temporary error")
+        mind.driver.request_cycle()
+        await asyncio.wait_for(mind.driver.when_idle(), 1)
+        mind._schedule_next_cycle.assert_not_called()
+        mind.heartbeat_engine.tick.side_effect = maintain
+        await asyncio.wait_for(mind.driver.submit_tick(), 1)
+        await mind.pfc._handle_user_message(msg)
+        assert not mind.pfc.pending_analysis and not mind.pfc.peek_general_tasks()
+        assert entity.get_update_conv_num() == 1
     finally:
         await mind.driver.close()
 

@@ -1,7 +1,7 @@
 """QQ 主动消息状态。只记录平台返回的事实，发送时不据此选取回复目标或拦截请求。
 
-模型可见：当前目标近期关闭主动消息时，在动态上下文说明被动回复条件及可核对的接口。
-Token 影响：仅命中时增加约 80 个 token，不轮询平台。
+模型可见：跨会话原文给出回复条件；近期关闭主动消息时说明限制和可核对的接口。
+Token 影响：通知预算内追加短提示，当前会话仅命中限制时注入，不轮询平台。
 缓存影响：按账号和完整会话在内存短期保存，不改稳定前缀或会话历史。
 """
 
@@ -15,6 +15,7 @@ from core.context_provider import ContextProviderRegistry, ProviderMeta, Provide
 from .events import Target
 
 GROUP_PROACTIVE_DENIED = "40034105"
+INVALID_MESSAGE_ID = "40034024"
 _EVENTS = {"GROUP_MSG_REJECT": False, "GROUP_MSG_RECEIVE": True,
            "C2C_MSG_REJECT": False, "C2C_MSG_RECEIVE": True}
 _TTL = 600
@@ -22,7 +23,7 @@ _TTL = 600
 
 def reply_hint(target: Target) -> str:
     check = "可用 qqbot_get_group_bot_state 核对群状态。" if target.kind == "group" else ""
-    return (f"{check}若确实在回复，可用 reply_to_message_id 指向本会话窗口内的入站原消息。"
+    return (f"{check}若确实在回复，用 reply_to_message_id 填窗口内入站原文的 reply_ref 或 message_id。"
             "引用已发消息不提供被动回复资格。")
 
 
@@ -67,8 +68,18 @@ class ProactiveMessages:
         if name in _EVENTS:
             self.observe(Target.parse(address), _EVENTS[name], started)
 
-    async def provide(self, scope: str) -> ProviderSnapshot | None:
+    def _denial(self, scope: str) -> _Observation | None:
         state = self._states.get(scope)
         if not state or state.allowed or monotonic() - state.started >= _TTL or not self._enabled():
+            return None
+        return state
+
+    def cross_reply_hint(self, scope: str) -> str:
+        status = "近期已拒绝主动发言。" if self._denial(scope) else "省略引用会转为主动发言。"
+        return status + "跨会话答复请指定该条来信的 reply_to_message_id。"
+
+    async def provide(self, scope: str) -> ProviderSnapshot | None:
+        state = self._denial(scope)
+        if not state:
             return None
         return ProviderSnapshot(content="QQ 近期提示当前会话关闭了主动消息。" + reply_hint(state.target))

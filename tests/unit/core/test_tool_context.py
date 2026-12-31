@@ -67,6 +67,23 @@ def test_retry_retains_identity_but_refreshes_revocation_floor() -> None:
     assert retry["requestId"] == before["anelf/action"]["requestId"]
 
 
+async def test_completed_tool_no_longer_claims_a_delayed_send() -> None:
+    gate = asyncio.Event()
+
+    async def delayed() -> str:
+        await gate.wait()
+        return context.current_call_id()
+
+    with context.tool_call("outer"):
+        with context.tool_call("inner"):
+            assert context.current_call_id() == "inner"
+            task = asyncio.create_task(delayed())
+        assert context.current_call_id() == "outer"
+        gate.set()
+        assert await task == ""
+    assert context.current_call_id() == ""
+
+
 async def test_trace_identity_is_inherited_without_changing_control_epochs() -> None:
     assert context.request_trace() == {}
 

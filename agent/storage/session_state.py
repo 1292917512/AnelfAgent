@@ -13,7 +13,8 @@ import aiosqlite
 
 from agent.messages import build_entity_scope, build_scope_id, parse_entity_scope
 from agent.session_memory import MemoryMode as MemoryMode
-from agent.storage.conversation_visibility import PENDING_RECEIPT, VISIBLE_MESSAGE
+from agent.storage.conversation_visibility import PENDING_RECEIPT
+from agent.storage.message_index import MEMORY_SOURCE
 
 
 class Receipt(TypedDict):
@@ -126,7 +127,7 @@ class SessionState:
         expected = {int(r["id"]): r["content"] for r in rows}
         async with self._writer() as db:
             actual = await db.execute_fetchall(
-                f"SELECT m.id,m.content FROM conversation_messages m WHERE memory_excluded=0 AND {VISIBLE_MESSAGE} "
+                f"SELECT m.id,m.content FROM conversation_messages m WHERE {MEMORY_SOURCE} "
                 f"AND NOT ({PENDING_RECEIPT}) AND m.id IN (SELECT value FROM json_each(?))",
                 (json.dumps(list(expected)),),
             )

@@ -32,7 +32,7 @@ from helpers.think_loop_fakes import (
 
 from agent.channel.schemas import MessageSegment, SegmentType
 from agent.llm.types import ChatResult, ImageContent, ToolCall
-from agent.messages import Everything, MessageGroupUser, MessageUser
+from agent.messages import EntityData, Everything, MessageGroupUser, MessageUser
 from agent.mind.autonomous import MindPhase
 from agent.mind.driver import MindDriver
 from agent.mind.execution.messages import _user_initiated, snapshot_watermark
@@ -206,16 +206,15 @@ class TestFeelImmediateAccept:
             await asyncio.gather(accepting, return_exceptions=True)
             await assistant.stop()
 
-    async def test_first_profile_finishing_after_the_reply_schedules_only_remaining_work(self, conv_data) -> None:
+    async def test_first_profile_finishing_after_reply_waits_for_maintenance(self, conv_data) -> None:
         mind = _QueuedMind(conv_data)
         assistant = AgentAssistant(mind, heartbeat_enabled=False)
         message = MessageUser(uid="1", adapter_key="qq", text_content="首次来信")
         batches: list[tuple[int, int]] = []
 
-        async def profile(*args: object) -> SimpleNamespace:
+        async def profile(*args: object) -> EntityData:
             await asyncio.wait_for(mind.driver.when_idle(), 2)
-            return SimpleNamespace(uid=message.uid, identity_scope=message.entity_scope, personality={},
-                                   add_conversations_num=lambda: 1)
+            return EntityData(uid=message.uid, adapter_key=message.adapter_key)
 
         async def cycle(*, is_heartbeat: bool) -> None:
             batches.append((mind.pfc.get_unread_count(message.entity_scope), len(mind.pfc.peek_general_tasks())))
@@ -226,7 +225,9 @@ class TestFeelImmediateAccept:
         try:
             await assistant.feel(message)
             await asyncio.wait_for(mind.driver.when_idle(), 2)
-            assert batches == [(1, 0), (0, 1)]
+            assert batches == [(1, 0)]
+            assert mind.pfc.pending_analysis.popleft() == (0, message.uid, "qq")
+            assert not mind.pfc.has_pending_tasks()
         finally:
             await assistant.stop()
 
@@ -343,7 +344,7 @@ class _QueuedMind(FakeMind):
         self.phase = MindPhase.IDLE
         self.interrupts = InterruptRegistry()
         self.driver = MindDriver(self)
-        self.channel_manager = SimpleNamespace(reply=AsyncMock())
+        self.channel_manager = SimpleNamespace(reply=AsyncMock(), get=lambda _: None)
         self.heartbeat_engine = SimpleNamespace(tick=AsyncMock(return_value=[]))
         self.delivered_scopes: list[str] = []
         self.tool_scopes: list[tuple[str, str]] = []

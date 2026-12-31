@@ -473,6 +473,8 @@
       "context_summary": "生成上下文摘要",
       "file_restore": "恢复近期文件上下文",
       "cognee_compact": "Cognee 存储维护",
+      "entity_profile": "维护实体画像",
+      "relation_extract": "核验关系候选",
       "tool_prepare": "准备工具目录"
     },
     "observationSummary": "本轮并入 {{total}} 条；这里展示 {{shown}} 条摘要，不影响模型接收。",

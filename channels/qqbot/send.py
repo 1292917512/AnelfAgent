@@ -28,7 +28,7 @@ from core.tool_context import request_trace
 from .client import QQAPI, DeliveryUnconfirmed, QQAPIError
 from .events import Target
 from .media import guild_image, upload_media
-from .proactive import GROUP_PROACTIVE_DENIED, ProactiveMessages, reply_hint
+from .proactive import GROUP_PROACTIVE_DENIED, INVALID_MESSAGE_ID, ProactiveMessages, reply_hint
 from .sequences import PASSIVE_WINDOW, reserve_sequences
 from .text import render_text, text_chunks, text_segments
 
@@ -123,20 +123,20 @@ class Replies:
             if len(self._latest) > 2048:
                 self._latest.popitem(last=False)
 
+    @staticmethod
+    def is_message_id(value: str) -> bool:
+        return not value.startswith(("event.", "REFIDX_"))
+
     def anchor(self, target: Target, reply_to: str | None) -> str:
-        if reply_to:
-            return reply_to
         window = PASSIVE_WINDOW if target.kind in {"c2c", "group"} else 300
         trace = request_trace()
-        if trace:
-            message_id = trace["message_id"]
-            if message_id and trace["scope"] == target.scope:
-                state = self._replies.get((target.address, message_id))
-                if state and state.received_at and time.time() - state.received_at >= window:
-                    raise ValueError("触发本轮的 QQ 消息已超过被动回复窗口")
-                # 恢复后仍以宿主绑定的原消息请求平台校验，绝不改挂其他人的消息。
-                return message_id
-            return ""
+        if reply_to or trace:
+            message_id = reply_to or (trace["message_id"] if trace["scope"] == target.scope else "")
+            state = self._replies.get((target.address, message_id))
+            if state and state.received_at and time.time() - state.received_at >= window:
+                raise ValueError("指定的 QQ 消息已超过被动回复窗口，未发送。请核对来信时间，不要改挂其他人的消息")
+            # 重连后缺少接收时间时仍由平台校验原始标识。
+            return message_id
         recent = self._latest.get(target.address)
         if recent and 0 <= time.time() - recent[1] < window:
             return recent[0]
@@ -225,7 +225,10 @@ class Sender:
         target = Target.for_session(request.channel.channel_id, str(request.extra.get("session_id") or ""))
         if target.kind == "channel" and not gateway_online:
             raise RuntimeError("QQ 子频道消息要求 WebSocket 网关在线，请检查接入方式和网关状态")
-        reply = self.replies.resolve(target, request.reply_to)
+        try:
+            reply = self.replies.resolve(target, request.reply_to)
+        except ValueError as exc:
+            return SendResponse(success=False, error=str(exc), code="INVALID_REPLY_REFERENCE", retryable=False)
         if not request.segments:
             raise ValueError("不能发送空消息")
         # 在第一次发送或上传前完成本地编码，避免无效后段造成部分发送后重试。
@@ -304,12 +307,14 @@ class Sender:
                 raise
             if exc.code in ("", "0") and (exc.status >= 500 or exc.status == 408 or 200 <= exc.status < 300):
                 raise DeliveryUnconfirmed(str(exc)) from exc
-            denied = proactive and target.kind == "group" and exc.code == GROUP_PROACTIVE_DENIED
-            if denied:
+            hint = None
+            if proactive and target.kind == "group" and exc.code == GROUP_PROACTIVE_DENIED:
                 self.proactive.observe(target, False, started)
+                hint = "QQ 拒绝了本群的主动消息。" + reply_hint(target)
+            elif body.get("msg_id") and exc.code == INVALID_MESSAGE_ID:
+                hint = "QQ 拒绝该引用，请核对原会话、入站原文和回复时限，勿删除引用改发主动消息。"
             return SendResponse(success=False, error=str(exc), code=exc.code or None,
-                                hint="QQ 拒绝了本群的主动消息。" + reply_hint(target) if denied else None,
-                                retryable=False if denied else None)
+                                hint=hint, retryable=False if hint else None)
         raw_id = result.get("id")
         if not raw_id or type(raw_id) not in (str, int) or not str(raw_id).strip():
             raise DeliveryUnconfirmed("QQ 未返回已发送消息 ID，投递未确认")

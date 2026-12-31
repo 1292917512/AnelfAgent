@@ -37,6 +37,7 @@ async def conv_data(tmp_path):
 
 @pytest.mark.parametrize("cancel", [False, True])
 async def test_profile_claim_survives_failure_and_cancellation(conv_data, monkeypatch, cancel):
+    from agent.messages import EntityData
     from agent.mind.prefrontal_cortex import PrefrontalCortex
     from core.config import ConfigManager
 
@@ -50,7 +51,7 @@ async def test_profile_claim_survives_failure_and_cancellation(conv_data, monkey
             entered.set()
             await release.wait()
             raise OSError("资料暂不可用")
-        return SimpleNamespace(uid=uid)
+        return EntityData(uid=uid, group_id=_group, adapter_key=_adapter)
 
     pending = []
     monkeypatch.setattr("agent.mind.prefrontal_cortex.spawn",
@@ -74,9 +75,12 @@ async def test_profile_claim_survives_failure_and_cancellation(conv_data, monkey
     assert await db.load_pending_tasks() == before
     assert (await pfc.pop_analysis_task()).uid == "second"
     await asyncio.gather(*pending)
-    restored = PrefrontalCortex(SimpleNamespace(get_anything=AsyncMock(return_value=SimpleNamespace(uid="first"))), conv_data)
+    cached = EntityData(uid="first", group_id="previous", adapter_key="qq")
+    restored = PrefrontalCortex(SimpleNamespace(get_anything=AsyncMock(return_value=cached)), conv_data)
     assert restored.restore_persisted_tasks(await db.load_pending_tasks()) == 1
-    assert (await restored.pop_analysis_task()).uid == "first"
+    task = await restored.pop_analysis_task()
+    assert task.uid == "first" and task.group_id == 0 and cached.group_id == "previous"
+    assert task.personality is cached.personality
     assert await restored.pop_analysis_task() is None
     await asyncio.gather(*pending)
     assert not await db.load_pending_tasks()

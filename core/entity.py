@@ -1158,7 +1158,7 @@ class EntityRegistry:
         cls, name: str, arguments: str = "", *, timeout: float = _DEFAULT_TOOL_TIMEOUT,
     ) -> str:
         """执行工具并关联请求、调用与结果；失败诊断只附加到工具链尾部。"""
-        from core.tool_context import request_trace
+        from core.tool_context import request_trace, tool_call
 
         call_id = uuid.uuid4().hex
         trace = request_trace()
@@ -1176,7 +1176,8 @@ class EntityRegistry:
         })
         log(f"▶ 执行工具 {labels}", "DEBUG", tag="实体")
         try:
-            result = await cls._invoke_tool(name, arguments, timeout=timeout)
+            with tool_call(call_id):
+                result = await cls._invoke_tool(name, arguments, timeout=timeout)
         except asyncio.CancelledError as exc:
             receipt = (redact_tool_result(exc.result, sensitive_result=sensitive_result)
                        if isinstance(exc, ToolCancelled) else "")

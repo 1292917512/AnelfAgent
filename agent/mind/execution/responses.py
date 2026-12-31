@@ -131,6 +131,7 @@ _ERROR_BRIEF_MAX = 150
 class _RoundFailures(NamedTuple):
     all_failed: bool
     briefs: list[str]
+    reported: bool
 
 
 def _round_failures(tool_chain: list[dict], tool_calls: list["ToolCall"]) -> _RoundFailures:
@@ -138,6 +139,7 @@ def _round_failures(tool_chain: list[dict], tool_calls: list["ToolCall"]) -> _Ro
     results = latest_tool_results(tool_chain)
     matched = 0
     progress = False
+    reported = True
     briefs: list[str] = []
     for call in tool_calls:
         message = results.get(call.id)
@@ -149,10 +151,13 @@ def _round_failures(tool_chain: list[dict], tool_calls: list["ToolCall"]) -> _Ro
         if receipt.status == "incomplete":
             progress = True
         if error := receipt.error:
+            diagnostic = payload.get("diagnostic") if isinstance(payload, dict) else None
+            if not isinstance(diagnostic, dict) or not diagnostic.get("call_id"):
+                reported = False
             if len(error) > _ERROR_BRIEF_MAX:
                 error = error[:_ERROR_BRIEF_MAX] + "…"
             briefs.append(f"{call.name}: {error}")
-    return _RoundFailures(not progress and matched > 0 and len(briefs) == matched, briefs)
+    return _RoundFailures(not progress and matched > 0 and len(briefs) == matched, briefs, reported)
 
 
 def _append_assistant_msg(

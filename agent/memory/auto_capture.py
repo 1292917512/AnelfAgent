@@ -38,7 +38,7 @@ from weakref import WeakValueDictionary
 from pydantic import ValidationError
 
 from agent.llm.response_parsing import parse_internal_array
-from agent.messages import build_entity_scope, parse_entity_scope
+from agent.messages import build_entity_scope, parse_entity_scope, parse_scope_id
 from core.config import get_config_bool, get_config_int, register_configs_safe
 from core.latebind import LateBinding, WireError
 from core.log import log
@@ -593,28 +593,22 @@ class AutoCapturePipeline:
         scope_key: str,
         messages: List[Dict[str, Any]],
     ) -> int:
-        """从提取批次中抽取关系事实落库到图谱（复用 graph.extract 的 prompt/解析）。"""
-        from .graph.extract import (
-            build_extract_prompt,
-            parse_relation_candidates,
-            render_material,
-            store_relation_candidates,
-        )
+        """提取本批关系，提交前按捕获会话核对原文。"""
+        from functools import partial
+
+        from .graph.extract import extract_relation_candidates, store_relation_candidates
 
         store = self._memory.memory_store
         assert store is not None
-        material = render_material(messages)
-        if len(material) < 30:
-            return 0
-        parts = scope_key.split(":")
-        adapter = parts[1] if len(parts) >= 3 else ""
-        prompt = build_extract_prompt(scope_key, scope_key, adapter, material)
+        adapter, _, _ = parse_scope_id(scope_key.partition(":")[2])
         try:
-            raw = await light_llm(prompt, purpose="自动捕获·关系提取")
+            candidates = await extract_relation_candidates(
+                messages, entity=scope_key, entity_key=scope_key, adapter=adapter,
+                generate=partial(light_llm, purpose="自动捕获·关系提取"),
+            )
         except Exception as exc:
             log(f"关系抽取调用失败 [{scope_key}]: {exc}", "DEBUG", tag="记忆")
             return 0
-        candidates = parse_relation_candidates(raw or "")
         async with capture_commit(scope_key, messages):
             return await store_relation_candidates(store.graph, candidates, messages, scope_key)
 

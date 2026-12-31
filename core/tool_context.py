@@ -29,10 +29,35 @@ class _Control:
     delegates: dict[str, str] = field(default_factory=dict)
 
 
+@dataclass(slots=True)
+class _ActiveCall:
+    """子任务共享单次调用的有效期，结束后其后续日志独立上报。"""
+
+    call_id: str
+
+
 _producer = uuid4().hex
 _lock = RLock()
 _controls: dict[str, _Control] = {}
 _request: ContextVar[ToolRequest | None] = ContextVar("tool_request", default=None)
+_active_call: ContextVar[_ActiveCall | None] = ContextVar("active_tool_call", default=None)
+
+
+@contextmanager
+def tool_call(call_id: str) -> Iterator[None]:
+    """标记由注册表统一记录结果的单次调用，嵌套调用退出后恢复外层归属。"""
+    call = _ActiveCall(call_id)
+    token = _active_call.set(call)
+    try:
+        yield
+    finally:
+        call.call_id = ""
+        _active_call.reset(token)
+
+
+def current_call_id() -> str:
+    call = _active_call.get()
+    return call.call_id if call else ""
 
 
 def register_control(server: str, world: str, barriers: frozenset[str]) -> None:

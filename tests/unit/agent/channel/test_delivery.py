@@ -124,10 +124,13 @@ async def test_background_send_cannot_acknowledge_a_later_model_input():
     release = asyncio.Event()
     async def send():
         await release.wait()
+        assert delivery_inputs(target, reply_to_message_id="m100") == {100}
+        assert not delivery_inputs(target, reply_to_message_id="m200")
         await confirm_delivery(target, delivery_inputs(target))
 
     def messages(ts):
-        return [{"_source": {"origin": "cross_channel_narrative", "scope": target, "role": "user", "id": ts}}]
+        return [{"_source": {"origin": "cross_channel_narrative", "scope": target, "role": "user",
+                             "id": ts, "message_id": f"m{ts}"}}]
 
     with capture_deliveries("user_qq:1", acknowledge=acknowledge):
         observe_delivery_context(messages(100))

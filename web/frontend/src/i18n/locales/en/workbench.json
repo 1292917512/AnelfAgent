@@ -473,6 +473,8 @@
       "context_summary": "Summarizing context",
       "file_restore": "Restoring recent file context",
       "cognee_compact": "Cognee storage maintenance",
+      "entity_profile": "Updating profile",
+      "relation_extract": "Checking relationship candidates",
       "tool_prepare": "Preparing tools"
     },
     "observationSummary": "{{total}} included this round; showing {{shown}} summaries. Model input is unchanged.",

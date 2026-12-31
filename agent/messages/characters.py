@@ -75,6 +75,16 @@ class EntityData(EverythingGroup):
     def get_update_conv_num(self) -> int:
         return int(self._get_element("conv_update_num"))
 
+    @property
+    def conversation_count(self) -> int:
+        """身份累计发言数，独立于维护阈值的周期计数。"""
+        return int(self._get_element("conv_num"))
+
+    def acknowledge_analysis(self, through: int) -> None:
+        """只结算本次读取前的增量，保留生成期间的新来信和已发生的阈值重置。"""
+        remaining = max(0, self.conversation_count - through)
+        self._set_element("conv_update_num", min(self.get_update_conv_num(), remaining))
+
     def reset_conversations_num(self) -> None:
         """重置增量计数器，用于周期性画像更新后重新开始计数。"""
         self._set_element("conv_update_num", 0)

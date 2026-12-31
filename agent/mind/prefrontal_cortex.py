@@ -530,14 +530,7 @@ class PrefrontalCortex:
         conv_count = user_entity.add_conversations_num()
         has_personality = bool(user_entity.personality.get("personality"))
 
-        if conv_count == 1 and not has_personality:
-            uid_str = str(anything.uid)
-            self.add_general_task(MindTask(
-                task_type=TaskType.PROFILE,
-                scope=user_entity.identity_scope,
-                uid=anything.uid,
-                preview=f"新用户 {uid_str} 首次出现，建立画像",
-            ))
+        if conv_count == 1 and not has_personality and user_entity.conversation_count == 1:
             self._enqueue_analysis(group_id, user_entity.uid or 0, adapter_key)
         elif conv_count >= self._analysis_threshold():
             self._enqueue_analysis(group_id, user_entity.uid or 0, adapter_key)
@@ -596,6 +589,9 @@ class PrefrontalCortex:
             entity = await self.everything_data.get_anything(*entry)
             if entity is None:
                 raise LookupError("画像分析实体尚不可用")
+            # 同一人的身份和计数跨群共享，分析材料来自本次排队的会话。
+            if entity.group_id != entry[0]:
+                entity = entity.model_copy(update={"group_id": entry[0]})
         self._persist_remove(self._analysis_task_keys.pop(entry, ""))
         return entity
 

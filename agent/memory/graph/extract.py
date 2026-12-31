@@ -1,10 +1,8 @@
-"""心跳关系抽取：从对话材料中提炼结构化关系事实并落库到关系图谱。
+"""从有来源的用户原话中提取关系候选，画像维护和自动捕获共用同一套证据校验。
 
-职责切分：本模块提供抽取 prompt、LLM 输出解析（纯函数，可测）与候选落库；
-LLM 调用由心跳引擎发起（复用画像分析的对话收集与 alias 合并）。
-Model Experience: 只从用户原文提取待核验关系，附精确引用；不把模型自身回复再次当作证据。
-Token effect: 抽取材料增加消息序号，候选未确认前不进入事实召回；不新增核验调用。
-Cache effect: 使用既有心跳抽取和动态记忆通道，不改稳定前缀。
+模型可见：单次提取只读编号原话，不带聊天工具、实时通知或反思链。
+Token 影响：最多使用最近 40 行中的 6000 字符，优先保留最新原文。
+缓存影响：提取使用独立的轻量模型请求，不修改主对话前缀。
 """
 
 from __future__ import annotations
@@ -12,16 +10,15 @@ from __future__ import annotations
 import json
 import math
 import re
-from typing import TYPE_CHECKING, Any, Dict, List
+from collections.abc import Awaitable, Callable
+from typing import Any, Dict, List
 
+from agent.llm.response_parsing import parse_internal_array
 from core.log import log
+from core.tags import tag_label
 
 from .store import GraphStore, parse_node_key
 from .verification import message_source_key
-
-if TYPE_CHECKING:
-    from agent.memory.ports import RelationHost
-    from agent.messages.characters import EntityData
 
 _MAX_CANDIDATES = 10
 _MAX_MATERIAL_CHARS = 6000
@@ -50,7 +47,7 @@ _RELATION_EXTRACT_PROMPT = """\
 
 ## 节点标识规则
 - 当前实体：{entity_key}
-- 对话中出现的其他用户：消息标签 [uid:xxx] 对应的标识为 user:{adapter}:xxx
+- 按每条原文的实际来源区分不同频道。消息标签 [uid:xxx] 对应 user:来源频道:xxx，缺省频道为 {adapter}
 - 无法确定 uid 的人物（只提到名字）：person:名字
 - 事物/话题/作品等概念：topic:名称（如 topic:火锅）
 
@@ -71,23 +68,20 @@ _RELATION_EXTRACT_PROMPT = """\
 """
 
 
-def parse_relation_candidates(raw: str, *, max_items: int = _MAX_CANDIDATES) -> List[Dict[str, Any]]:
-    """解析 LLM 输出为关系候选列表（容错：截取首个 JSON 数组，逐项校验）。
-
-    非法项静默丢弃；整体解析失败返回空列表（调用方按"本轮无产出"处理）。
-    """
-    text = (raw or "").strip()
-    if not text:
-        return []
-    m = _JSON_ARRAY_RE.search(text)
-    if not m:
-        return []
-    try:
-        items = json.loads(m.group(0))
-    except json.JSONDecodeError:
-        return []
-    if not isinstance(items, list):
-        return []
+def parse_relation_candidates(
+    raw: str, *, max_items: int = _MAX_CANDIDATES, require_array: bool = False,
+) -> List[Dict[str, Any]]:
+    """内部任务区分空数组与无效输出，历史文本允许从说明中取出数组。"""
+    if require_array:
+        items = parse_internal_array(raw)
+    else:
+        match = _JSON_ARRAY_RE.search(raw or "")
+        if not match:
+            return []
+        try:
+            items = json.loads(match.group(0))
+        except json.JSONDecodeError:
+            return []
 
     candidates: List[Dict[str, Any]] = []
     for item in items[:max_items]:
@@ -137,47 +131,43 @@ def build_extract_prompt(entity_desc: str, entity_key: str, adapter: str, materi
     )
 
 
-def render_material(conversation: List[Dict[str, Any]]) -> str:
-    """把对话记录渲染为抽取材料（保留 [uid:] 等实体标签，倒取最近若干条）。"""
-    lines: List[str] = []
-    for index, msg in enumerate(conversation):
-        if index < len(conversation) - 40 or msg.get("role") != "user":
+def _excerpts(conversation: list[dict[str, Any]]) -> list[tuple[int, str, str]]:
+    """最近原话优先；返回实际可见的文字范围，提交时也只认同一范围内的证据。"""
+    excerpts: list[tuple[int, str, str]] = []
+    remaining = _MAX_MATERIAL_CHARS
+    for index in reversed(range(max(0, len(conversation) - 40), len(conversation))):
+        msg = conversation[index]
+        content = msg.get("content")
+        if msg.get("role") != "user" or not isinstance(content, str) or not content.strip():
             continue
-        content = msg.get("content", "")
-        if not isinstance(content, str) or not content.strip():
-            continue
-        lines.append(f"[source_index:{index}] [user] {content.strip()}")
-    return "\n".join(lines)
+        source = msg.get("scope_key")
+        prefix = tag_label("source_index", str(index)) + (f" ({source}) " if source else " ")
+        available = remaining - len(prefix)
+        text = content.strip()
+        if available <= 0 or (excerpts and len(text) > available):
+            break
+        excerpts.append((index, prefix, text[:available]))
+        remaining = available - len(text) - 1
+        if remaining <= 0:
+            break
+    return excerpts[::-1]
 
 
-async def extract_and_store_relations(
-    mind: "RelationHost",
-    entity: "EntityData",
-    conversation: List[Dict[str, Any]],
-) -> int:
-    """从对话材料抽取关系并落库，返回新增/更新的边数（0 表示无产出或失败）。"""
-    if not mind.memory_store:
-        return 0
-    identity_type, identity_id = entity.identity_parts
-    entity_key = f"{identity_type}:{identity_id}"
+def render_material(conversation: list[dict[str, Any]]) -> str:
+    """保留用户原话的真实行序号、频道与发言人。"""
+    return "\n".join(prefix + text for _, prefix, text in _excerpts(conversation))
+
+
+async def extract_relation_candidates(
+    conversation: list[dict[str, Any]], *, entity: str, entity_key: str, adapter: str,
+    generate: Callable[[str], Awaitable[str]],
+) -> list[dict[str, Any]]:
+    """只提取，不持有来源锁。由调用方在提交时复核原文与归属。"""
     material = render_material(conversation)
     if len(material) < 30:
-        return 0
-
-    prompt = build_extract_prompt(
-        entity.get_entity_desc(), entity_key, entity.adapter_key or "", material,
-    )
-    raw = await mind.reflect(
-        [{"role": "user", "content": f"[系统任务 - relation_extract]\n{prompt}"}],
-    )
-    candidates = parse_relation_candidates(raw or "")
-    if not candidates:
-        return 0
-
-    stored = await store_relation_candidates(mind.memory_store.graph, candidates, conversation, entity_key)
-    if stored:
-        log(f"关系抽取: {entity.get_entity_desc()} -> {stored} 条关系", tag="心跳")
-    return stored
+        return []
+    raw = await generate(build_extract_prompt(entity, entity_key, adapter, material))
+    return parse_relation_candidates(raw, require_array=True)
 
 
 async def store_relation_candidates(
@@ -185,17 +175,16 @@ async def store_relation_candidates(
 ) -> int:
     """统一验证自动提取的原始引用并保存候选，心跳与自动捕获共用。"""
     stored = 0
+    visible = {index: text for index, _, text in _excerpts(conversation)} if candidates else {}
     for cand in candidates:
         index = cand["source_index"]
-        if (not isinstance(index, int) or isinstance(index, bool)
-                or not max(0, len(conversation) - 40) <= index < len(conversation)):
+        if type(index) is not int or index not in visible or cand["evidence"] not in visible[index]:
             continue
         source = conversation[index]
-        content = source.get("content", "")
-        if source.get("role") != "user" or not isinstance(content, str) or cand["evidence"] not in content:
-            continue
+        content = source["content"]
         identity = source.get("id") or source.get("message_id")
-        evidence_source = {"key": message_source_key(entity_key, identity, content), "entity": entity_key,
+        origin = source.get("scope_key") or entity_key
+        evidence_source = {"key": message_source_key(origin, identity, content), "entity": origin,
                            "message_id": identity,
                            "source_index": index, "role": "user", "quote": cand["evidence"]}
         try:

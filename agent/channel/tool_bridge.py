@@ -10,8 +10,8 @@
 - **频道特有工具**：其余标记方法注册为 ``{channel_id}_{method}`` 命名，
   tags=[channel_id]，handler 为绑定方法（无 channel_id 参数）。
 
-模型只在投递确认后看到相应正文或简短的媒体类型、说明和投票问题。
-Token 增量为非文本消息的短标记及实际说明，位置、号码、文件路径不额外写入正文。
+模型可通过统一引用参数选择来信。投递确认后才看到相应正文或简短的媒体类型、说明和投票问题。
+Token 增量为可选引用参数、非文本消息的短标记及实际说明，位置、号码、文件路径不额外写入正文。
 缓存仍随原会话追加，工具声明和稳定前缀不携带实时回执。
 
 PFC 注入沿用现有 tag 机制：capability tag 命中通用工具，adapter_key tag
@@ -386,7 +386,7 @@ async def _run_outbound(
     经管道完成，频道工具本体只负责实际投递。kwargs 为 LLM 入参（target_id
     形态，未经 _prepare_call）；内容摘要按常见文本参数提取供事实面判定。
     """
-    from .output_tools import execute_send_action
+    from .output_tools import SendTarget, execute_send_action
 
     target_id = str(kwargs.get("target_id") or kwargs.get("chat_id") or "")
     if not target_id:
@@ -403,13 +403,20 @@ async def _run_outbound(
     else:
         content = history_label or str(kwargs.get("content") or kwargs.get("text") or "")
 
-    async def _invoke(ch: Any, resolved_target_id: str, channel_type: str, session: str) -> Any:
+    async def _invoke(ch: Any, target: SendTarget) -> Any:
         parameters = dict(kwargs)
         parameters.pop("target_id", None)
-        parameters["chat_id"] = resolved_target_id
-        if session:
-            parameters["session_id"] = session
-        call_kwargs = _prepare_call(fn, parameters, channel_id, resolved_type=channel_type)
+        parameters["chat_id"] = target.address
+        if target.session_id:
+            parameters["session_id"] = target.session_id
+        parameters.pop("reply_to_message_id", None)
+        if _has_param(fn, "reply_to_message_id"):
+            parameters["reply_to_message_id"] = target.reply_to
+        elif target.reply_to:
+            if not (_accepts_var_kwargs(fn) or _has_param(fn, "reply_to")):
+                raise ValueError("当前频道的该操作不支持指定回复引用")
+            parameters["reply_to"] = target.reply_to
+        call_kwargs = _prepare_call(fn, parameters, channel_id, resolved_type=target.channel_type)
         raw = fn(**call_kwargs)
         if inspect.isawaitable(raw):
             raw = await raw
@@ -507,6 +514,12 @@ def _merge_params(cap_value: str, supporters: Dict[str, Tuple[Callable, ChannelT
         name="channel_id", type="string", required=False,
         description="目标频道标识（缺省取当前会话频道）",
     )]
+    if (cap_value in {"send_video", "send_audio"} and "reply_to_message_id" not in merged
+            and any(_accepts_var_kwargs(fn) or _has_param(fn, "reply_to") for fn, _ in supporters.values())):
+        merged["reply_to_message_id"] = ToolParam(
+            name="reply_to_message_id", type="string", required=False,
+            description="要回复的来信 reply_ref 或 message_id",
+        )
     for p in merged.values():
         p.required = p.name in (required_in_all or set())
         result.append(p)

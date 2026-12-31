@@ -1587,10 +1587,12 @@ class SqliteBackend:
             where.append(VISIBLE_MESSAGE)
         fields = "id, role, content, ts_ns, media_json"
         if for_memory:
-            where.extend(("memory_excluded=0", VISIBLE_MESSAGE))
+            where.append(message_index.MEMORY_SOURCE)
             fields += ", EXISTS(SELECT 1 FROM reply_work_history w WHERE w.message_row=m.id)"
             if after_id is not None:
                 fields += f", ({PENDING_RECEIPT})"
+            else:
+                where.append(f"NOT ({PENDING_RECEIPT})")
         elif not visible_only:
             fields += f", {CANCELLED}"
         if include_message_id:
@@ -1699,6 +1701,14 @@ class SqliteBackend:
             "AND o.row_id IN (SELECT value FROM json_each(?)) LIMIT 1",
             (after_id, scope_type, scope_id, json.dumps(list(row_ids))),
         ))
+
+    async def reply_message_id(
+        self, scope_type: str, scope_id: str, *, row_id: int = 0, message_id: str = "",
+    ) -> str:
+        """按原文行号或平台 ID 精确核对目标，拒绝撤回、过期版本和多义引用。"""
+        return await message_index.reply_message_id(
+            await self._get_db(), scope_type, scope_id, row_id=row_id, message_id=message_id,
+        )
 
     async def find_conversation_by_message_id(
         self,

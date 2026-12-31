@@ -7,14 +7,15 @@
 频道能力工具由 ``tool_bridge`` 负责：适配器用 ``@channel_tool`` 标记方法，
 频道注册时自动扫描注册（通用能力跨频道共享路由，特有方法按频道 tag 注入）。
 
-模型可见：回执保留实际收件人、转述来源、媒体引用及历史保存状态，地址冲突返回参数错误。
-Token 影响：回执增加少量目标与媒体字段，无额外模型调用。
-缓存影响：仅工具结果，不改变稳定前缀。
+模型可见：文本和媒体可选择来信短引用；新话题不核销跨会话来信。回执保留实际投递结果。
+Token 影响：引用参数与失败回执增加少量字段，正确引用无需额外查询工具。
+缓存影响：工具定义固定，投递状态只进入工具结果，不按来信改变前缀。
 """
 
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 
 from agent.messages import build_entity_scope, build_session_scope_id, parse_entity_scope, parse_scope_id
@@ -23,7 +24,8 @@ from core.conversation_scope import current_scope
 from core.entity import EntityRegistry
 from core.latebind import LateBinding
 from core.log import log
-from core.tags import strip_message_meta_tags
+from core.tags import strip_message_meta_tags, tag_label
+from core.tool_context import current_call_id
 from core.tool_errors import ErrorCause, error_from_exception, tool_error
 from core.tool_registry import deferred_tool
 from core.tool_results import extract_error_text
@@ -35,11 +37,14 @@ from .delivery import (
     confirms_send,
     delivery_inputs,
     delivery_tags,
+    displayed_references,
     native_message_ids,
     pending_delivery_inputs,
 )
 from .outbound_guard import guard_empty_conversation, guard_outbound, note_outbound
 from .receipts import track_submission
+from .references import resolve_reply
+from .reply_policy import ReplyPolicy
 from .schemas import TextRelay
 
 EntityRegistry.register_group_order("output", 0)
@@ -323,12 +328,30 @@ def _delivery_rejection(result: str, scope: str = "", mode: DeliveryMode = "chan
     return json.dumps(payload, ensure_ascii=False)
 
 
+@dataclass(frozen=True, slots=True)
+class SendTarget:
+    """一次投递的最终地址与原生引用，所有发送入口共享同一次解析。"""
+
+    address: str
+    channel_type: str
+    session_id: str
+    reply_to: str = ""
+
+    def options(self) -> dict[str, str]:
+        options = {"channel_type": self.channel_type}
+        if self.session_id:
+            options["session_id"] = self.session_id
+        if self.reply_to:
+            options["reply_to"] = self.reply_to
+        return options
+
+
 async def execute_send_action(
         *,
         channel_id: str,
         target_id: str,
         operation: str,
-        invoke: Callable[[Any, str, str, str], Awaitable[Any]],
+        invoke: Callable[[Any, SendTarget], Awaitable[Any]],
         enrich: Optional[Callable[[dict, bool], None]] = None,
         success_suffix: str = "",
         outbound_preview: str = "",
@@ -339,6 +362,7 @@ async def execute_send_action(
         interim: bool = False,
         file_path: str = "",
         reply_to_message_id: str = "",
+        new_topic: bool = False,
         relay_from: str = "",
 ) -> str:
     """统一发送执行管道：校验 → 目标解析 → 出站事实面 → 调用频道 → 历史固化 → 日志。
@@ -375,15 +399,33 @@ async def execute_send_action(
         if rejection:
             return _delivery_rejection(rejection, target_scope, delivery_mode)
         reply_scope = relay_from or target_scope
-        observed = delivery_inputs(reply_scope, reply_to_message_id=reply_to_message_id)
+        native = reply_to_message_id
+        shown = displayed_references(reply_scope)
+        if not relay_from and (reply_to_message_id or new_topic or shown):
+            async def lookup(row_id: int, message_id: str) -> str:
+                if not conversation_data_port.bound:
+                    return ""
+                return await conversation_data_port.get().router.sqlite.reply_message_id(
+                    scope_type, scope_id, row_id=row_id, message_id=message_id,
+                )
+
+            native, rejection = await resolve_reply(
+                reply_to_message_id, scope=target_scope, new_topic=new_topic, lookup=lookup,
+                policy=ReplyPolicy.from_channel(ch), shown=shown,
+            )
+            if rejection:
+                return _delivery_rejection(rejection, target_scope, delivery_mode)
+        # 频道只收原生 ID，核销保留调用方所选引用，以区分沿用同一平台 ID 的不同版本。
+        observed = frozenset() if new_topic else delivery_inputs(reply_scope, reply_to_message_id=reply_to_message_id)
         frozen = frozenset() if interim else pending_delivery_inputs(reply_scope, observed)
-        raw = await invoke(ch, resolved_target_id, channel_type, session_id)
+        target = SendTarget(resolved_target_id, channel_type, session_id, "" if relay_from else native)
+        raw = await invoke(ch, target)
         if isinstance(raw, TextRelay):
             if relay_from:
                 raise ValueError("转述必须指向能直接投递的频道")
             return await send_text_to_channel(
                 raw.channel_id, raw.target_id, raw.content, reply_to_message_id, delivery_mode=delivery_mode,
-                interim=interim, relay_from=target_scope,
+                interim=interim, relay_from=target_scope, new_topic=new_topic,
             )
         parsed, confirmed = _check_send_result(raw, channel_id, target_id)
         voice_cid = parsed.pop("_voice_cid", "")
@@ -405,6 +447,8 @@ async def execute_send_action(
             resolved_target_id=resolved_target_id,
             resolved_channel_type=channel_type,
         )
+        if reply_to_message_id:
+            parsed["requested_reply_to"] = reply_to_message_id
         if enrich:
             enrich(parsed, confirmed)
 
@@ -441,9 +485,12 @@ async def execute_send_action(
                     reply_to=str(parsed.get("submitted_reply_to") or ""),
                 )
                 parsed["confirmed_chars"] = len(prefix)
-            log(f"{operation}部分提交: [{channel_id}] -> {target_id}", "WARNING", tag="通道")
-        else:
-            log(f"{operation}发送失败: [{channel_id}] -> {target_id}: {parsed.get('error', '?')}", "WARNING", tag="通道")
+        if receipt_status not in ("sent", "accepted"):
+            call_id = current_call_id()
+            label = tag_label("call_id", call_id) if call_id else ""
+            status_text = "部分提交" if partial else "发送失败"
+            log(f"{operation}{status_text}{label}: [{channel_id}] -> {target_id}: {parsed.get('error', '?')}",
+                "DEBUG" if call_id else "WARNING", tag="通道")
         return json.dumps(parsed, ensure_ascii=False)
     except Exception as e:
         if confirmed:
@@ -507,6 +554,7 @@ async def send_message(
         target_id: str,
         content: str = "",
         reply_to_message_id: str = "",
+        new_topic: bool = False,
 ) -> str:
     """向指定频道发送文本消息，是答复、澄清和告知进度的默认方式。content 不能为空。
 
@@ -521,27 +569,21 @@ async def send_message(
         channel_id: 频道标识（通过 list_channels 获取）
         target_id: 目标会话，优先沿用完整 scope，裸 ID 同号时可指定 user: 或 group:
         content: 消息文本内容（支持 [at_uid:xxx] 格式 @ 提及用户）
-        reply_to_message_id: 可选，指定回复引用的消息 ID（为空则普通发送）
+        reply_to_message_id: 回复指定来信优先填该条 reply_ref，也可填原生 message_id
+        new_topic: 跨会话主动另起话题，不引用或结清对方来信
     """
-    return await send_text_to_channel(channel_id, target_id, content, reply_to_message_id)
+    return await send_text_to_channel(channel_id, target_id, content, reply_to_message_id, new_topic=new_topic)
 
 
-async def _submit_text(
-    channel: Any, target_id: str, channel_type: str, session: str, content: str, reply_to: str = "",
-) -> Any:
+async def _submit_text(channel: Any, target: SendTarget, content: str) -> Any:
     if not content:
         return tool_error("content 参数不能为空，请提供要发送的消息内容", cause=ErrorCause.PARAM)
     resolver = getattr(channel, "resolve_text_relay", None)
     if resolver is not None:
-        relay = resolver(target_id, content)
+        relay = resolver(target.address, content)
         if isinstance(relay, TextRelay):
             return relay
-    kwargs = {"channel_type": channel_type}
-    if reply_to:
-        kwargs["reply_to"] = reply_to
-    if session:
-        kwargs["session_id"] = session
-    return await channel.send_text(target_id, content, **kwargs)
+    return await channel.send_text(target.address, content, **target.options())
 
 
 async def send_test_text(channel_id: str, target_id: str, text: str, *, relay_from: str = "") -> dict[str, Any]:
@@ -550,7 +592,7 @@ async def send_test_text(channel_id: str, target_id: str, text: str, *, relay_fr
     if error:
         return json.loads(error)
     address, kind, session = _resolve_send_target(channel_id, target_id, channel)
-    raw = await _submit_text(channel, address, kind, session, strip_message_meta_tags(text).strip())
+    raw = await _submit_text(channel, SendTarget(address, kind, session), strip_message_meta_tags(text).strip())
     if isinstance(raw, TextRelay):
         if relay_from:
             raise ValueError("转述必须指向能直接投递的频道")
@@ -569,20 +611,18 @@ async def send_test_text(channel_id: str, target_id: str, text: str, *, relay_fr
 async def send_text_to_channel(
     channel_id: str, target_id: str, content: str, reply_to_message_id: str = "", *,
     session_id: str = "", delivery_mode: DeliveryMode = "channel", interim: bool = False, relay_from: str = "",
+    new_topic: bool = False,
 ) -> str:
     """工具与会话正文共用的文本出口，统一清洗、路由、回执、历史与语音。"""
     # 剥离 LLM 可能模仿历史格式带入的元数据标签（[message_id:xxx] 等），
     # 清洗结果同时用于发送与对话历史入库，保证所见即所存
     content = strip_message_meta_tags(content or "").strip()
 
-    async def _invoke(ch: Any, resolved_target_id: str, channel_type: str, session: str) -> Any:
-        return await _submit_text(ch, resolved_target_id, channel_type, session, content,
-                                  "" if relay_from else reply_to_message_id)
+    async def _invoke(ch: Any, target: SendTarget) -> Any:
+        return await _submit_text(ch, target, content)
 
     def _enrich(parsed: dict, _: bool) -> None:
         parsed["content"] = content[:200]
-        if reply_to_message_id:
-            parsed["requested_reply_to"] = reply_to_message_id
 
     result = await execute_send_action(
         channel_id=channel_id,
@@ -595,6 +635,7 @@ async def send_text_to_channel(
         record_content=content,
         speak_on_call=True,
         reply_to_message_id=reply_to_message_id,
+        new_topic=new_topic,
         session_id=session_id,
         delivery_mode=delivery_mode, interim=interim, relay_from=relay_from,
     )
@@ -620,7 +661,9 @@ async def _speak_if_on_call(target_scope: str, content: str, cid: str) -> str:
 
 
 @deferred_tool(group="output", tags=["send_photo"], source="channel.output")
-async def send_photo(channel_id: str, target_id: str, photo: str, caption: str = "") -> str:
+async def send_photo(
+    channel_id: str, target_id: str, photo: str, caption: str = "", reply_to_message_id: str = "",
+) -> str:
     """向指定频道发送图片。
 
     Args:
@@ -628,12 +671,10 @@ async def send_photo(channel_id: str, target_id: str, photo: str, caption: str =
         target_id: 目标会话 ID（用户 uid 或群组 group_id）
         photo: 图片文件路径或 URL
         caption: 图片说明文字
+        reply_to_message_id: 要回复的来信 reply_ref 或 message_id
     """
-    async def _invoke(ch: Any, resolved_target_id: str, channel_type: str, session: str) -> Any:
-        kwargs: dict[str, Any] = {"caption": caption, "channel_type": channel_type}
-        if session:
-            kwargs["session_id"] = session
-        return await ch.send_photo(resolved_target_id, photo, **kwargs)
+    async def _invoke(ch: Any, target: SendTarget) -> Any:
+        return await ch.send_photo(target.address, photo, caption=caption, **target.options())
 
     def _enrich(parsed: dict, ok: bool) -> None:
         parsed["media_path"] = photo
@@ -648,25 +689,26 @@ async def send_photo(channel_id: str, target_id: str, photo: str, caption: str =
         operation="图片",
         invoke=_invoke,
         enrich=_enrich,
+        reply_to_message_id=reply_to_message_id,
         outbound_preview=caption or "图片",
         record_content=caption or "[图片]",
     )
 
 
 @deferred_tool(group="output", tags=["send_voice"], source="channel.output")
-async def send_voice(channel_id: str, target_id: str, voice: str) -> str:
+async def send_voice(
+    channel_id: str, target_id: str, voice: str, reply_to_message_id: str = "",
+) -> str:
     """向指定频道发送语音消息。
 
     Args:
         channel_id: 频道标识（通过 list_channels 获取）
         target_id: 目标会话 ID（用户 uid 或群组 group_id）
         voice: 语音文件路径
+        reply_to_message_id: 要回复的来信 reply_ref 或 message_id
     """
-    async def _invoke(ch: Any, resolved_target_id: str, channel_type: str, session: str) -> Any:
-        kwargs: dict[str, Any] = {"channel_type": channel_type}
-        if session:
-            kwargs["session_id"] = session
-        return await ch.send_voice(resolved_target_id, voice, **kwargs)
+    async def _invoke(ch: Any, target: SendTarget) -> Any:
+        return await ch.send_voice(target.address, voice, **target.options())
 
     def _enrich(parsed: dict, ok: bool) -> None:
         parsed["media_path"] = voice
@@ -679,13 +721,16 @@ async def send_voice(channel_id: str, target_id: str, voice: str) -> str:
         operation="语音",
         invoke=_invoke,
         enrich=_enrich,
+        reply_to_message_id=reply_to_message_id,
         outbound_preview="语音",
         record_content="[语音]",
     )
 
 
 @deferred_tool(group="output", tags=["send_file"], source="channel.output")
-async def send_file(channel_id: str, target_id: str, file_path: str, caption: str = "") -> str:
+async def send_file(
+    channel_id: str, target_id: str, file_path: str, caption: str = "", reply_to_message_id: str = "",
+) -> str:
     """向指定频道发送文件。
 
     Args:
@@ -693,12 +738,10 @@ async def send_file(channel_id: str, target_id: str, file_path: str, caption: st
         target_id: 目标会话 ID（用户 uid 或群组 group_id）
         file_path: 文件路径
         caption: 文件说明文字
+        reply_to_message_id: 要回复的来信 reply_ref 或 message_id
     """
-    async def _invoke(ch: Any, resolved_target_id: str, channel_type: str, session: str) -> Any:
-        kwargs: dict[str, Any] = {"caption": caption, "channel_type": channel_type}
-        if session:
-            kwargs["session_id"] = session
-        return await ch.send_file(resolved_target_id, file_path, **kwargs)
+    async def _invoke(ch: Any, target: SendTarget) -> Any:
+        return await ch.send_file(target.address, file_path, caption=caption, **target.options())
 
     def _enrich(parsed: dict, ok: bool) -> None:
         parsed["media_path"] = file_path
@@ -714,6 +757,7 @@ async def send_file(channel_id: str, target_id: str, file_path: str, caption: st
         file_path=file_path,
         invoke=_invoke,
         enrich=_enrich,
+        reply_to_message_id=reply_to_message_id,
         outbound_preview=caption or "文件",
         record_content=caption or "[文件]",
     )

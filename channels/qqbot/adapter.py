@@ -54,13 +54,13 @@ class QQBotChannel(QQBotTools, BaseChannel[QQBotConfig]):
     metadata = ChannelMetadata(name=display_name, description="通过 QQ 开放平台收发群、用户和频道消息",
                                author="AnelfAgent", tags=["qq", "qqbot"])
     _Configs = QQBotConfig
-    reply_policy = ReplyPolicy(instructions=(
+    _REPLY_INSTRUCTIONS = (
         "QQ 官方机器人使用 OpenID，不能与普通 QQ 的数字账号互换。普通回复用 send_message，"
-        "可指定 reply_to_message_id，不必额外 @ 对方。group.* 群聊用 send_message 提及指定成员时，"
+        "默认沿用本轮来信，指定其他来信用 reply_to_message_id 填 reply_ref 或 message_id。group.* 群聊用 send_message 提及指定成员时，"
         "content 写 [at_uid:成员OpenID]，自动按 Markdown 投递；显式排版或键盘用 qqbot_send_markdown。"
         "channel.* 子频道的文本和 Markdown 均支持提及。"
         "不要自行拼接平台提及标签。@全体用 [at_uid:all]，受平台权限和频次限制；单聊与频道私信不支持提及。"
-    ))
+    )
     capabilities = {
         ChannelCapability.SEND_TEXT, ChannelCapability.SEND_PHOTO, ChannelCapability.SEND_VOICE,
         ChannelCapability.SEND_AUDIO, ChannelCapability.SEND_VIDEO, ChannelCapability.SEND_FILE,
@@ -89,6 +89,11 @@ class QQBotChannel(QQBotTools, BaseChannel[QQBotConfig]):
         self._known_chats: OrderedDict[str, dict[str, str]] = OrderedDict()
         self._last_event_at = 0.0
         super().__init__()
+
+    @property
+    def reply_policy(self) -> ReplyPolicy:
+        return ReplyPolicy(instructions=self._REPLY_INSTRUCTIONS, cross_reply_hint=self.proactive.cross_reply_hint,
+                           verify_reply_id=Replies.is_message_id)
 
     def _context_enabled(self) -> bool:
         return self._sender is not None and self.status != ChannelStatus.ERROR and self.config.context_inject
@@ -283,16 +288,21 @@ class QQBotChannel(QQBotTools, BaseChannel[QQBotConfig]):
             keyboard_id: 平台审批的键盘模板 ID，与 buttons 二选一，模板需平台权限。
             buttons: 自定义按钮，按行声明，仅单聊和群聊可用。kind 默认 command，点击即发送 data 并引用本消息
             session_id: 频道私信的会话目标，普通群聊或单聊省略
-            reply_to_message_id: 需要引用的原消息 ID，普通发送时省略
+            reply_to_message_id: 要回复的来信 reply_ref 或 message_id，普通发送时省略
         """
         return await self.send_text(chat_id, content, parse_mode="markdown", session_id=session_id,
                                     reply_to=reply_to_message_id or None,
                                     keyboard_id=keyboard_id, buttons=buttons)
 
     @channel_tool(outbound=True, description="向 QQ 单聊或群聊发送带封面和跳转链接的图文卡片")
-    async def send_card(self, chat_id: str, title: str, content: str, url: str, pic_url: str, session_id: str = "") -> str:
-        """标题最多 50 字，正文最多 200 字，跳转链接和封面均使用 HTTPS。"""
-        return await self.send_text(chat_id, content, session_id=session_id,
+    async def send_card(self, chat_id: str, title: str, content: str, url: str, pic_url: str, session_id: str = "",
+                        reply_to_message_id: str = "") -> str:
+        """标题最多 50 字，正文最多 200 字，跳转链接和封面均使用 HTTPS。
+
+        Args:
+            reply_to_message_id: 要回复的来信 reply_ref 或 message_id
+        """
+        return await self.send_text(chat_id, content, session_id=session_id, reply_to=reply_to_message_id or None,
                                     card={"title": title, "url": url, "pic_url": pic_url})
 
     async def get_self_info(self) -> ChannelUser:

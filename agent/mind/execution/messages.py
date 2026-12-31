@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Dict, List
 
+from agent.channel.references import project_conversation
 from agent.context.message_schema import is_genuine_user_message
 from agent.mind.execution.media_pipeline import prepare_inbound_media
 from agent.mind.execution.state import ExecutionContext, RoundState, ThinkMode
@@ -169,8 +170,10 @@ async def _merge_new_messages(ctx: ExecutionContext, state: RoundState) -> bool:
         # 入口清洗同时保证 FTS/embedding/摘要链路拿到干净文本）
         if isinstance(content, str) and has_surrogates(content):
             content = clean_surrogates(content)
-        additions.append({"role": m["role"], "content": content,
-                          "_source": {"origin": "conversation", "id": m.get("id", 0), "ts_ns": m["ts_ns"]}})
+        additions.append(project_conversation({
+            "role": m["role"], "content": content,
+            "_source": {"origin": "conversation", "id": m.get("id", 0), "ts_ns": m["ts_ns"]},
+        }))
     ctx.active_tools, additions = await prepare_inbound_media(
         mind, additions, scope=ctx.current_scope, adapter_key=ctx.adapter_key,
         row_ids=incoming, active_tools=ctx.active_tools, existing_messages=ctx.base_messages + ctx.tool_chain,

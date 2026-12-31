@@ -234,6 +234,25 @@ def test_passive_reply_expiry(monkeypatch: pytest.MonkeyPatch, kind: str, lifeti
         now += 1
         with pytest.raises(ValueError, match="被动回复窗口"):
             replies.anchor(target, None)
+    with tool_request(Target("group", "another").scope, message_id="other"):
+        with pytest.raises(ValueError, match="被动回复窗口"):
+            replies.resolve(target, "m")
+
+
+async def test_rejected_anchor_does_not_become_a_proactive_denial(bot: BotFixture, monkeypatch) -> None:
+    channel, _ = bot
+    target = Target("group", "a")
+    api = AsyncMock(side_effect=QQAPIError(400, "40034024", "trace", "invalid msg_id"))
+    monkeypatch.setattr(channel.api, "request", api)
+    with tool_request(Target("group", "other").scope):
+        rejected = json.loads(await channel.send_text(target.address, "回复", reply_to="in"))
+        assert rejected["code"] == "40034024" and rejected["retryable"] is False
+        assert "原会话" in rejected["hint"] and not await channel.proactive.provide(target.scope)
+        assert api.await_args.kwargs["json"]["msg_id"] == "in"
+        channel._replies.remember(target.address, "past", time.time() - 7200)
+        expired = json.loads(await channel.send_text(target.address, "已过期", reply_to="past"))
+        assert expired["code"] == "INVALID_REPLY_REFERENCE" and expired["retryable"] is False
+        assert api.await_count == 1
 
 
 async def test_token_single_flight_401_refresh_and_ambiguous_write() -> None:
@@ -971,8 +990,11 @@ async def test_proactive_denial_preserves_sent_text_and_leaves_the_choice_to_the
         facts = await collect_provider_messages(None, target.scope)
         assert len(facts) == 1 and facts[0]["_layer"] == "provider" and "主动消息" in facts[0]["content"]
         assert await collect_provider_messages(None, other.scope) == []
+        assert "近期已拒绝" in channel.reply_policy.cross_guidance(target.scope)
+        assert "近期已拒绝" not in channel.reply_policy.cross_guidance(other.scope)
         channel.config.context_inject = False
         assert await collect_provider_messages(None, target.scope) == []
+        assert "近期已拒绝" not in channel.reply_policy.cross_guidance(target.scope)
         channel.config.context_inject = True
     with tool_request(target.scope, message_id="from-a"):
         assert json.loads(await channel.send_text(other.address, "独立群"))["success"]

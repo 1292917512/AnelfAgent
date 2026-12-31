@@ -61,8 +61,8 @@ class _Channel:
 async def _send(content: str = "hello", *, record_content: str = "") -> tuple[str, _Channel]:
     channel = _Channel()
 
-    async def _invoke(_ch, target_id: str, channel_type: str, session: str):
-        return await channel.send_text(target_id, content, channel_type=channel_type)
+    async def _invoke(_ch, target):
+        return await channel.send_text(target.address, content, **target.options())
 
     result = await execute_send_action(
         channel_id="qq", target_id="1292917512",
@@ -483,10 +483,12 @@ class TestSessionInheritance:
         assert recorded["session_id"] == ""
 
 
-@pytest.mark.parametrize("specialized", [False, True])
-async def test_quoted_cross_reply_only_settles_the_selected_speaker(monkeypatch, sqlite, specialized: bool):
+@pytest.mark.parametrize("route", ["native", "text", "rich", "photo", "voice", "file", "audio", "video"])
+async def test_quoted_cross_reply_only_settles_the_selected_speaker(monkeypatch, sqlite, route: str):
     from unittest.mock import AsyncMock, MagicMock
 
+    from agent.channel.references import project_conversation
+    from agent.channel.reply_policy import ReplyPolicy
     from agent.config import MindConfig
     from agent.messages import MessageGroupUser
     from agent.mind.cross_channel import build_cross_channel_narrative
@@ -498,33 +500,61 @@ async def test_quoted_cross_reply_only_settles_the_selected_speaker(monkeypatch,
     pfc = PrefrontalCortex(MagicMock(), data)
     mind = SimpleNamespace(pfc=pfc, config=MindConfig(), conversation_data=data)
     owner = "user_webui:1"
-    for uid in ("11", "22"):
-        msg = MessageGroupUser(uid=uid, group_id="3", adapter_key="qq", adapter_message_id="m" + uid,
+    ids = {uid: ("m" if route == "native" else "native.Platform." * 9) + uid for uid in ("11", "22")}
+    for uid in ids:
+        msg = MessageGroupUser(uid=uid, group_id="3", adapter_key="qq", adapter_message_id=ids[uid],
                                text_content="请确认" + uid, to_me=True)
         await data.add_conversation_record_by_everything(msg)
     for row in await sqlite.pending_replies(0):
         pfc.restore_input(row)
     scope = msg.entity_scope
     assert pfc.get_unread_count(scope) == 2
-    channel = _Channel()
+    send = AsyncMock(return_value={"success": True})
+    channel = SimpleNamespace(send_text=send, send_photo=send, send_voice=send, send_file=send,
+                              reply_policy=ReplyPolicy(cross_reply_hint=lambda _: "须选择来信"))
+    monkeypatch.setattr(output_tools, "conversation_data_port", SimpleNamespace(bound=True, get=lambda: data))
     monkeypatch.setattr(output_tools, "_validate_channel", lambda cid: (channel, None))
     monkeypatch.setattr(output_tools, "_resolve_send_target", lambda *_: ("3", "group", ""))
     monkeypatch.setattr(output_tools, "_record_sent_reply", AsyncMock(return_value=True))
     with capture_deliveries(owner, acknowledge=pfc.acknowledge_delivery):
-        observe_delivery_context(await build_cross_channel_narrative(mind, owner))
-        if specialized:
+        notices = await build_cross_channel_narrative(mind, owner)
+        observe_delivery_context(notices)
+        selected = next(m for m in notices if m["_source"].get("message_id") == ids["11"])
+        tags = dict(etag_all(selected["content"]))
+        ref = tags["message_id"] if route == "native" else tags["reply_ref"]
+        if route != "native":
+            assert len(ref) < len(ids["11"]) and ids["11"] not in selected["content"]
+            original = (await data.get_conversation_record_by_everything(msg, schedule_fold=False))[0]
+            view = project_conversation(original)
+            assert dict(etag_all(view["content"]))["reply_ref"] == ref
+            assert ids["11"] in view["content"] and "reply_ref" not in original["content"]
+            # 下一轮只展示进度，不能隐式结清上一轮的两条原话。
+            observe_delivery_context([])
+            missing = json.loads(await output_tools.send_message("qq", scope, "确认第一项"))
+            assert missing["code"] == "REPLY_REFERENCE_REQUIRED" and ref in missing["reply_options"]
+            send.assert_not_awaited()
+        if route in ("audio", "video"):
+            from agent.channel.tool_bridge import _run_outbound
+
+            result = await _run_outbound("qq", "send_" + route, send, {
+                "target_id": scope, route: "本地媒体", "reply_to_message_id": ref,
+            })
+        elif route == "rich":
             from agent.channel.tool_bridge import _run_outbound
 
             async def send_rich(chat_id: str, content: str, reply_to_message_id: str) -> dict:
-                assert reply_to_message_id == "m11"
-                return {"success": True}
+                return await send(chat_id, content, reply_to=reply_to_message_id)
 
             result = await _run_outbound("qq", "send_rich", send_rich, {
-                "target_id": scope, "content": "确认第一项", "reply_to_message_id": "m11",
+                "target_id": scope, "content": "确认第一项", "reply_to_message_id": ref,
             })
         else:
-            result = await output_tools.send_message("qq", scope, "确认第一项", reply_to_message_id="m11")
-        assert json.loads(result)["success"]
+            fn = output_tools.send_message if route in {"native", "text"} else getattr(output_tools, "send_" + route)
+            result = await fn("qq", scope, "确认第一项", reply_to_message_id=ref)
+        receipt = json.loads(result)
+        assert receipt["success"] and receipt["requested_reply_to"] == ref
+        send.assert_awaited_once()
+        assert send.await_args.kwargs["reply_to"] == ids["11"]
     assert pfc.get_unread_count(scope) == 1
     assert [uid for uid, _ in pfc.get_group_recent_senders(scope)] == ["22"]
     assert [row["id"] for row in await sqlite.pending_replies(0)] == [msg._conversation_row_id]

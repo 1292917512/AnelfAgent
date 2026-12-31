@@ -9,6 +9,8 @@ import aiosqlite
 from agent.messages.revision import MessageRevision
 from core.tags import etag_all
 
+from .conversation_visibility import VISIBLE_MESSAGE
+
 # 撤回优先于编辑。补到的附件不恢复已改动或撤回的旧话。
 REVISION_ORDER = ("CASE i.revision WHEN 'recall' THEN 3 WHEN 'edit' THEN 2 WHEN 'attachment' THEN 1 ELSE 0 END DESC, "
                   "CASE WHEN i.revision != '' THEN i.source_ts_ns ELSE 0 END DESC, ")
@@ -25,10 +27,33 @@ CURRENT_VERSION = f"""NOT EXISTS (
 )"""
 
 
+# 首次读取和提交前复核共用同一条件。撤回本身可供聊天核对，不作为新的记忆证据。
+MEMORY_SOURCE = f"""m.memory_excluded=0 AND {VISIBLE_MESSAGE} AND {CURRENT_VERSION}
+AND NOT EXISTS (SELECT 1 FROM conversation_message_ids i WHERE i.row_id=m.id AND i.revision='recall')"""
+
+
 def _header(content: str) -> tuple[str, str]:
     """仅兼容受信入站前缀，引用预览和正文中的标签不能建立关联。"""
     tags = dict(reversed(etag_all(content.partition("\n")[0], prefix_only=True)))
     return tags.get("message_id", "").strip(), tags.get("reply_to", "")
+
+
+async def reply_message_id(
+    db: aiosqlite.Connection, scope_type: str, scope_id: str, *, row_id: int, message_id: str,
+) -> str:
+    """短引用限入站原话，原生 ID 也可引用自己发出的分段。修订事件 ID 不能当作原话。"""
+    if bool(row_id) == bool(message_id):
+        raise ValueError("回复引用须且只能提供一种标识")
+    match = "i.row_id=? AND m.role='user'" if row_id else "i.message_id=?"
+    rows = await db.execute_fetchall(
+        "SELECT DISTINCT i.message_id, CASE WHEN i.revision!='' THEN m.content END "
+        "FROM conversation_message_ids i CROSS JOIN conversation_messages m ON m.id=i.row_id "
+        f"WHERE {match} AND m.scope_type=? AND m.scope_id=? AND i.revision!='recall' "
+        f"AND {VISIBLE_MESSAGE} AND {CURRENT_VERSION} LIMIT 2",
+        (row_id or message_id, scope_type, scope_id),
+    )
+    ids = {mid for mid, revised in rows if revised is None or _header(revised)[0] == mid}
+    return ids.pop() if len(ids) == 1 else ""
 
 
 async def initialize(db: aiosqlite.Connection) -> None:

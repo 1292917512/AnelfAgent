@@ -894,7 +894,7 @@ async def execute_send_action(
         channel_id=channel_id,
         target_id=target_id,
         operation=operation,
-        invoke=invoke,
+        invoke=lambda ch, target: invoke(ch, target.address, target.channel_type, target.session_id),
         enrich=enrich,
         success_suffix=success_suffix,
         outbound_preview=outbound_preview,

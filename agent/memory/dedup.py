@@ -71,13 +71,14 @@ class RetainedDuplicate:
 
 async def light_llm(
     prompt: str, *, purpose: str = "轻量记忆", temperature: float | None = None, timeout: float = 120.0,
+    reasoning_effort: str = "",
 ) -> str:
     """轻量一次性 LLM 调用（无工具、带模型回退），供提取/合成类内部任务使用。
 
     经 chat_with_fallback 流式通道调用：按空闲窗口判死（思考/输出中不计时，
     完全静默超 timeout 才超时），长思考模型不再被墙钟掐断。可经
     memory_light_model 指定专用轻量模型（检索规划在回复关键路径上，更快
-    的模型直接降低召回延迟；不存在/停用回落默认主模型），思考等级经
+    的模型直接降低召回延迟；不存在/停用回落默认主模型），未指定思考等级时经
     memory_judge_reasoning_effort 配置（空 = 跟随模型自身配置）。
 
     Model Experience:
@@ -103,7 +104,7 @@ async def light_llm(
     options: Dict[str, Any] = {}
     if temperature is not None:
         options["temperature"] = temperature
-    effort = normalize_effort(get_config("memory_judge_reasoning_effort", ""))
+    effort = normalize_effort(reasoning_effort) or normalize_effort(get_config("memory_judge_reasoning_effort", ""))
     if effort:
         options["reasoning_effort"] = effort
     result = await manager.chat_with_fallback(
@@ -448,7 +449,7 @@ _DEDUP_CONFIGS = {
         },
         "memory_light_model": {
             "title": "记忆轻量模型",
-            "description": "用于自动捕获事实和关系、去重合并文本、检索规划、日期便签归档与反思处理。留空或指定模型不可用时跟随默认主模型。Cognee 抽取模型单独设置。",
+            "description": "用于画像维护、关系提取、自动捕获、去重合并文本、检索规划、日期便签归档与反思处理。留空或指定模型不可用时跟随默认主模型。Cognee 抽取模型单独设置。",
             "default": "",
             "value_type": ConfigValueType.MODEL,
             "advanced": True,

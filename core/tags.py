@@ -89,11 +89,11 @@ def replace_tags(text: str, replace: Callable[[str, str], str]) -> str:
 # 消息上下文元数据标签（渲染进对话历史、仅作系统元数据，禁止出现在出站文本中）。
 # nickname 已不再渲染（与 name 恒同值），保留剥离以覆盖存量历史行
 _META_TAG_NAMES = (
-    "time", "sent_at", "group_name", "channel", "session_id", "message_id",
+    "time", "sent_at", "group_name", "channel", "session_id", "message_id", "reply_ref",
     "group_id", "uid", "name", "nickname", "reply_to", "to_me", "addressed_by", "revision", "event_id", "kind", "push",
     "speaker_scope", "face_scope", "delivery_mode", "delivery_status", "delivery_scope",
     "recall_mode", "recall_background", "recall_tag",
-    "task_id", "current_task", "notification", "scope", "role", "skill",
+    "task_id", "current_task", "notification", "scope", "role", "skill", "source_index",
 )
 
 

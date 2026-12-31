@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 
 from agent.messages import build_entity_scope
 from agent.session_memory import effective_mode, memory_boundary, mode_for, observe_inputs, sessions_port
@@ -50,10 +50,16 @@ async def capture_commit(scope_key: str, rows: list[dict]) -> AsyncIterator[None
     if not sessions_port.bound:
         yield
         return
-    kind, _, sid = scope_key.partition(":")
-    scope = build_entity_scope(kind, "", sid)
     sessions = sessions_port.get()
-    async with sessions.commit_lock(scope):
-        if sessions.known_mode(scope) != "normal" or not await sessions.valid_sources(rows):
+    # 联合画像包含主身份、群聊及别名原文。按固定顺序短暂取得各来源的锁，避免交叉等待。
+    keys = {scope_key, *(r["scope_key"] for r in rows if r.get("scope_key"))}
+    async with AsyncExitStack() as stack:
+        for key in sorted(keys):
+            kind, _, sid = key.partition(":")
+            scope = build_entity_scope(kind, "", sid)
+            await stack.enter_async_context(sessions.commit_lock(scope))
+            if sessions.known_mode(scope) != "normal":
+                raise CapturePaused
+        if not await sessions.valid_sources(rows):
             raise CapturePaused
         yield

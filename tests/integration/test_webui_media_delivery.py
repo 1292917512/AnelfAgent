@@ -100,8 +100,8 @@ async def test_media_survives_source_removal_and_history_reload(media_runtime, t
         caption = ""
         raw = await output_tools.send_voice("webui", "web_user", str(source))
     else:
-        async def invoke(ch, target, channel_type, session):
-            return await getattr(ch, method)(target, str(source), caption=caption, session_id=session)
+        async def invoke(ch, target):
+            return await getattr(ch, method)(target.address, str(source), caption=caption, **target.options())
         raw = await output_tools.execute_send_action(
             channel_id="webui", target_id="web_user", operation=kind, invoke=invoke,
         )

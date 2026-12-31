@@ -60,10 +60,18 @@
 
 - Webhook 校验 AppID、Ed25519 签名及时间戳，再将事件提交给 Anelf。提交失败时释放去重键。两种接入方式共用有界去重，同一会话的消息 ID、消息索引或互动 ID 可识别重投。互动确认失败后，可单独补确认而不重复提交消息。同一频道实例停止再启动时保留同账号的记录，换 AppID 时清空。进程重启后历史判重由 Anelf 入站管线承担。
 - WebSocket 将心跳和有序入站处理分开。心跳携带最后收到的序号；断线、心跳确认超时或入站积压达到上限时，Resume 携带最后成功受理的序号。无效会话重新 Identify。权限、封禁或分片配置错误进入故障状态，由频道看门狗处理。
-- 文本与媒体优先使用显式回复目标，否则按当前思考轮的会话和原消息 ID 选择被动回复。跨会话发送走主动消息；直接调用 SDK 且没有思考轮时可使用本会话最近的有效消息。引用自己的出站消息使用回执的 `ext_info.ref_idx`。单聊和 QQ 群聊的被动回复窗口为 60 分钟，频道场景为 5 分钟。QQ 群通常每条可回复 5 次；机器人账号的管理员同时也是该群群主或管理员时，额度为 50 次。过期拒绝后停止发送。[QQ 消息规则](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/overview.html) · [群聊接口](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages.post.html)
+- 文本、媒体、Markdown 和卡片工具可把来信的 `reply_ref` 或 `message_id` 填入
+  `reply_to_message_id`。同会话省略引用时仍绑定当前思考轮的触发消息。已展示其他会话的
+  来信后，跨会话答复需要选择对应原文。主动另起话题用 `send_message(new_topic=true)`，
+  该操作不会结清来信。直接调用 SDK 且没有思考轮时仍可使用本会话最近的有效消息。
+  引用自己的出站消息使用回执的 `ext_info.ref_idx`，可视引用本身不提供被动回复资格。
+- 本地找不到有效引用或已知被动回复窗口到期时，发送前返回 `INVALID_REPLY_REFERENCE`。
+  平台返回 `40034024` 时，核对原文、窗口和会话归属，保留平台错误与追踪号。两种情况均不
+  自动切换为主动发送，也不改用另一人的消息。
+- 单聊和 QQ 群聊的被动回复窗口为 60 分钟，频道场景为 5 分钟。QQ 群通常每条可回复 5 次；机器人账号的管理员同时也是该群群主或管理员时，额度为 50 次。过期拒绝后停止发送。[QQ 消息规则](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/overview.html) · [群聊接口](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages.post.html)
 - 群主动消息返回 `40034105` 时，回执保留平台错误码和回复条件。主动消息开关事件、显式查询
   `qqbot_get_group_bot_state` 和主动投递的结果只更新对应账号与会话。开启 `context_inject` 时，
-  近期的限制在本会话动态区提示最多 10 分钟。被动回复成功不会清除限制，开启事件、查询确认开启
+  近期的限制会在本会话动态区及跨会话原文通知的可用预算内提示最多 10 分钟。被动回复成功不会清除限制，开启事件、查询确认开启
   或主动发送成功会解除提示。提示不改变发送目标、选择原消息或发起重试。
 - 群聊和单聊的被动回复在发送前按 AppID、目标、原消息预留本批 `msg_seq`。
   在被动回复窗口内重试相同 `SendRequest` 会复用分段序号，主动补充请构造新请求。
