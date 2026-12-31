@@ -22,6 +22,7 @@ class ConnectionOut(BaseModel):
     username: str = ""
     description: str = ""
     status: str = "disconnected"
+    auto_connect: bool = False
     proxy_mode: ProxyMode = "direct"
     last_error: str = ""
     connected_at: int = 0

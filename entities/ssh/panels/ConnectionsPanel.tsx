@@ -6,6 +6,7 @@ import { sshApi } from "./api";
 import { Card } from "@/components/common/Card";
 import { ConfirmDialog } from "@/components/ui";
 import { StatusDot } from "@/components/common/StatusDot";
+import { apiErrorMessage } from "@/lib/api";
 import { toast } from "@/stores/toast-store";
 import type { SshConnection, SshStatus } from "./types";
 
@@ -63,7 +64,10 @@ export function ConnectionsPanel({ onEdit, onCreate }: ConnectionsPanelProps) {
   const disconnectMutation = useMutation({
     mutationFn: (name: string) => sshApi.disconnect(name),
     onSuccess: () => { toast.success(t("messages.disconnectSuccess")); invalidate(); },
-    onError: () => toast.error(t("messages.disconnectFailed")),
+    onError: (error) => {
+      toast.error(apiErrorMessage(error, t("messages.disconnectFailed")));
+      invalidate();
+    },
   });
 
   const removeMutation = useMutation({
@@ -130,6 +134,16 @@ export function ConnectionsPanel({ onEdit, onCreate }: ConnectionsPanelProps) {
                   {conn.username}@{conn.host}:{conn.port}
                   {conn.description && ` · ${conn.description}`}
                 </div>
+                {conn.auto_connect && (
+                  <div className="mt-0.5 text-xs text-muted">
+                    {conn.status === "connected" ? t("status.autoConnect") : (
+                      <button className="text-accent hover:underline" disabled={disconnectMutation.isPending}
+                        onClick={() => disconnectMutation.mutate(conn.name)}>
+                        {t("actions.cancelAutoConnect")}
+                      </button>
+                    )}
+                  </div>
+                )}
                 {conn.last_error && (
                   <div className="text-xs text-danger truncate mt-0.5">{conn.last_error}</div>
                 )}
@@ -157,6 +171,7 @@ export function ConnectionsPanel({ onEdit, onCreate }: ConnectionsPanelProps) {
                 ) : (
                   <button
                     onClick={() => connectMutation.mutate(conn.name)}
+                    disabled={conn.status === "connecting"}
                     title={t("actions.connect")}
                     className="p-1.5 rounded-md text-muted hover:text-ok hover:bg-hover transition-all"
                   >

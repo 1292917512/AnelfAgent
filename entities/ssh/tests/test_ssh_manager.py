@@ -18,6 +18,7 @@ import pytest
 
 import entities.ssh.manager as manager_module
 from core.config import ConfigManager
+from entities.ssh.key_store import KeyStorageError
 from entities.ssh.manager import (
     STATUS_CONNECTED,
     STATUS_DISCONNECTED,
@@ -38,7 +39,7 @@ _real_probe_tcp = _probe_tcp
 class FakeResult:
     """模拟 asyncssh.SSHCompletedProcess。"""
 
-    def __init__(self, returncode: int = 0, stdout: str = "", stderr: str = "") -> None:
+    def __init__(self, returncode: int = 0, stdout: str | bytes = "", stderr: str | bytes = "") -> None:
         self.returncode = returncode
         self.stdout = stdout
         self.stderr = stderr
@@ -290,7 +291,8 @@ class TestExecute:
         assert result["exit_code"] == 127
         assert result["stderr"] == "not found"
         assert "127" in result["error"] and "not found" in result["error"]
-        assert manager.get_snapshot("web")["status"] == STATUS_CONNECTED
+        snapshot = manager.get_snapshot("web")
+        assert snapshot is not None and snapshot["status"] == STATUS_CONNECTED
 
     async def test_stdout_failure_keeps_execution_facts(self, manager: SshConnectionManager) -> None:
         from entities.ssh.schemas import ExecResult
@@ -445,6 +447,73 @@ class TestConnectDisconnect:
         assert snapshot is not None
         assert snapshot["status"] == STATUS_DISCONNECTED
         assert fake.closed is True
+
+    async def test_first_connection_requires_success_before_remembering(
+        self, manager: SshConnectionManager, seeded_store: SshConfigStore,
+    ) -> None:
+        with patch.object(asyncssh, "connect", side_effect=ConnectionError("offline")):
+            with pytest.raises(ConnectionError):
+                await manager.connect("web")
+        assert not manager.list_statuses()[0]["auto_connect"]
+        fake = FakeConn([])
+        with patch.object(asyncssh, "connect", AsyncMock(return_value=fake)), \
+                patch.object(seeded_store, "_write", side_effect=OSError("write failed")):
+            with pytest.raises(KeyStorageError):
+                await manager.connect("web")
+        assert fake.closed and not manager.list_statuses()[0]["auto_connect"]
+
+    async def test_startup_isolates_failures_and_allows_disabling_an_offline_host(
+        self, manager: SshConnectionManager, seeded_store: SshConfigStore,
+    ) -> None:
+        await seeded_store.save({"name": "offline", "host": "offline", "username": "u", "password": "pw"})
+        await seeded_store.set_auto_connect("web", True)
+        await seeded_store.set_auto_connect("offline", True)
+        fake = FakeConn([])
+
+        async def dial(host: str, *args: Any, **kwargs: Any) -> FakeConn:
+            if host == "offline":
+                raise ConnectionError("offline")
+            return fake
+
+        with patch.object(asyncssh, "connect", side_effect=dial) as connect:
+            manager.start()
+            manager.start()
+            await asyncio.gather(*manager._restoring.values())
+            assert connect.call_count == 2
+        offline, web = manager.list_statuses()
+        assert offline["status"] == STATUS_ERROR and offline["auto_connect"]
+        assert web["status"] == STATUS_CONNECTED and web["auto_connect"]
+        await manager.disconnect("offline")
+        await manager.close_all()
+        assert fake.closed and not manager._restoring
+        assert [item["auto_connect"] for item in manager.list_statuses()] == [False, True]
+        renamed = await manager.save_profile({"name": "renamed"}, update_name="web")
+        assert renamed["auto_connect"]
+        changed = await manager.save_profile({"host": "other"}, update_name="renamed")
+        assert not changed["auto_connect"]
+
+    @pytest.mark.parametrize("manual", [True, False])
+    async def test_shutdown_cancels_handshake_but_only_manual_disconnect_clears_startup(
+        self, manager: SshConnectionManager, seeded_store: SshConfigStore, manual: bool,
+    ) -> None:
+        await seeded_store.set_auto_connect("web", True)
+        started = asyncio.Event()
+
+        async def dial(*args: Any, **kwargs: Any) -> None:
+            started.set()
+            await asyncio.Future()
+
+        with patch.object(asyncssh, "connect", side_effect=dial):
+            manager.start()
+            async with asyncio.timeout(3):
+                await started.wait()
+                if manual:
+                    await manager.disconnect("web")
+                else:
+                    await manager.close_all()
+        assert not manager._restoring
+        snapshot = manager.list_statuses()[0]
+        assert snapshot["status"] == STATUS_DISCONNECTED and snapshot["auto_connect"] is not manual
 
 
 class TestTcpProbe:
@@ -662,7 +731,8 @@ class TestWorkDirTracking:
                 result = await manager.execute("pwd")
         assert fake.run_commands[-1] == "pwd"
         assert result["work_dir"] == result["requested_work_dir"] == ""
-        assert manager.get_snapshot("web")["work_dir"] == ""
+        snapshot = manager.get_snapshot("web")
+        assert snapshot is not None and snapshot["work_dir"] == ""
 
     @staticmethod
     def _stdout_with_marker(body: str, path: str) -> str:
@@ -760,8 +830,8 @@ class TestWorkDirTracking:
         with patch("entities.ssh.manager.asyncssh.connect", AsyncMock(return_value=fake)):
             await manager.execute("cd /var/www")
             await manager.disconnect("web")
-        assert manager.get_snapshot("web") is not None
-        assert manager.get_snapshot("web")["work_dir"] == ""
+        snapshot = manager.get_snapshot("web")
+        assert snapshot is not None and snapshot["work_dir"] == ""
 
 
 class TestChdirBanner:

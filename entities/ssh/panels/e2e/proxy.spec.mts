@@ -3,7 +3,7 @@ import { test, expect } from "../../../../web/frontend/e2e/fixtures";
 const connection = {
   name: "test-host", host: "192.168.1.10", port: 22, username: "test", description: "Local test",
   status: "disconnected", proxy_mode: "direct", last_error: "", connected_at: 0, last_used_at: 0,
-  is_default: true, has_password: true, has_key: false,
+  is_default: true, has_password: true, has_key: false, auto_connect: false,
 };
 
 test.beforeEach(async ({ page }) => {
@@ -24,7 +24,15 @@ test("SSH private key entry submits only the selected source and preserves saved
       await route.fulfill({ json: { default: saved.name, connections: calls.length ? [saved] : [] } });
       return;
     }
-    calls.push(route.request().postDataJSON());
+    const payload = route.request().postDataJSON();
+    calls.push(payload);
+    if (payload.password) {
+      saved.has_password = true;
+      saved.has_key = false;
+    } else if (payload.private_key || payload.key_path) {
+      saved.has_password = false;
+      saved.has_key = true;
+    }
     await route.fulfill({ json: saved });
   });
   await page.goto("/webui/entities/ssh");
@@ -34,6 +42,19 @@ test("SSH private key entry submits only the selected source and preserves saved
   await page.getByLabel("Username", { exact: true }).fill(saved.username);
   const save = page.getByRole("button", { name: "Save", exact: true });
   const edit = page.getByRole("button", { name: "Edit", exact: true });
+  const loginPassword = page.getByLabel("Login password", { exact: true });
+  const auth = page.getByRole("group", { name: "Authentication method" });
+  const sources = page.getByRole("group", { name: "Private key source" });
+  await expect(auth.getByRole("radio", { name: "Password" })).toBeChecked();
+  await expect(sources).toHaveCount(0);
+  await expect(save).toBeDisabled();
+  await loginPassword.fill("unsaved password");
+  await expect(save).toBeEnabled();
+  await auth.getByText("Private key", { exact: true }).click();
+  await expect(loginPassword).toHaveCount(0);
+  await expect(sources.getByRole("radio")).toHaveCount(3);
+  await expect(sources.getByRole("radio", { name: "Private key path" })).toBeChecked();
+  await expect(save).toBeDisabled();
   const paste = "-----BEGIN OPENSSH PRIVATE KEY-----\nmock-paste\n-----END OPENSSH PRIVATE KEY-----";
   await page.getByText("Paste private key", { exact: true }).click();
   await expect(save).toBeDisabled();
@@ -44,6 +65,8 @@ test("SSH private key entry submits only the selected source and preserves saved
   await edit.click();
   expect(calls[0]).toMatchObject({ private_key: paste, passphrase: "test phrase" });
   expect(calls[0]).not.toHaveProperty("key_path");
+  expect(calls[0]).not.toHaveProperty("password");
+  await expect(auth.getByRole("radio", { name: "Private key" })).toBeChecked();
   await expect(page.getByRole("radio", { name: "Keep saved key" })).toBeChecked();
   await expect(page.getByLabel("Key passphrase")).toHaveValue("");
   await page.getByLabel("Description").fill("Revised");
@@ -76,12 +99,41 @@ test("SSH private key entry submits only the selected source and preserves saved
   await edit.click();
   expect(calls[3]).toMatchObject({ key_path: "~/.ssh/id_rsa" });
   expect(calls[3]).not.toHaveProperty("private_key");
-  await page.getByText("Remove key and use password", { exact: true }).click();
+  await auth.getByText("Password", { exact: true }).click();
+  await expect(sources).toHaveCount(0);
+  await expect(page.getByLabel("Key passphrase")).toHaveCount(0);
+  await expect(page.getByText(/Saving removes the private key/)).toBeVisible();
   await expect(save).toBeDisabled();
-  await page.getByLabel("Password", { exact: true }).fill("test password");
+  await loginPassword.fill("test password");
+  await save.click();
+  await edit.click();
+  expect(calls[4]).toMatchObject({ password: "test password", key_path: "", private_key: "", passphrase: "" });
+  await expect(loginPassword).toHaveValue("");
+  await expect(save).toBeEnabled();
+  await auth.getByText("Private key", { exact: true }).click();
+  await expect(page.getByText(/Saving removes the previous login password/)).toBeVisible();
+  await expect(save).toBeDisabled();
+  await page.getByLabel("Private key path on the Agent host").fill("~/.ssh/new");
   await save.click();
   await expect(edit).toBeVisible();
-  expect(calls[4]).toMatchObject({ password: "test password", key_path: "", private_key: "", passphrase: "" });
+  expect(calls[5]).toMatchObject({ password: "", key_path: "~/.ssh/new", passphrase: "" });
+});
+
+test("SSH startup reconnect can be cancelled while the host is offline", async ({ page }) => {
+  const saved = { ...connection, auto_connect: true, status: "error", last_error: "Host offline" };
+  await page.route("**/api/entity/ssh/connections", (route) =>
+    route.fulfill({ json: { default: saved.name, connections: [saved] } }));
+  await page.route("**/api/entity/ssh/connections/test-host/disconnect", (route) => {
+    Object.assign(saved, { auto_connect: false, status: "disconnected", last_error: "" });
+    return route.fulfill({ json: saved });
+  });
+  await page.goto("/webui/entities/ssh");
+  await expect(page.getByText("Host offline")).toBeVisible();
+  const disable = page.getByRole("button", { name: "Cancel startup reconnect" });
+  await disable.click();
+  await expect(disable).toHaveCount(0);
+  await expect(page.getByText("Disconnected", { exact: true }).first()).toBeVisible();
+  await expect(page.getByRole("button", { name: "Connect", exact: true })).toBeEnabled();
 });
 
 test("SSH route override keeps the saved default and exposes configuration links", async ({ page }, testInfo) => {

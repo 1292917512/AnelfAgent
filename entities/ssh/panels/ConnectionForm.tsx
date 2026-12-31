@@ -4,13 +4,13 @@ import { useTranslation } from "react-i18next";
 import { FileUp, Save, X } from "lucide-react";
 import { sshApi } from "./api";
 import { Card } from "@/components/common/Card";
-import { Textarea } from "@/components/ui";
+import { Input, Textarea } from "@/components/ui";
 import { apiErrorMessage } from "@/lib/api";
 import { toast } from "@/stores/toast-store";
 import type { SshConnection, SshConnectionCreateRequest } from "./types";
 
-const keyModes = ["keep", "none", "path", "paste", "upload"] as const;
-type KeyMode = typeof keyModes[number];
+const keySources = ["keep", "path", "paste", "upload"] as const;
+type AuthMode = "password" | typeof keySources[number];
 const maxKeyBytes = 64 * 1024;
 
 interface ConnectionFormProps {
@@ -19,9 +19,31 @@ interface ConnectionFormProps {
   onDone: () => void;
 }
 
-const inputCls =
-  "w-full px-3 py-2 text-sm rounded-md border border-border bg-elevated text-foreground " +
-  "placeholder:text-muted focus:outline-none focus:ring-1 focus:ring-accent";
+function AuthOptions<T extends string>({ name, legend, value, options, onChange }: {
+  name: string;
+  legend: string;
+  value: T;
+  options: readonly T[];
+  onChange: (value: T) => void;
+}) {
+  const { t } = useTranslation("ssh");
+  return (
+    <fieldset className="min-w-0">
+      <legend className="mb-1.5 text-sm font-medium text-heading">{legend}</legend>
+      <div className="flex flex-wrap gap-2">
+        {options.map((option) => (
+          <label key={option} className="cursor-pointer">
+            <input className="peer sr-only" name={name} type="radio" value={option}
+              checked={value === option} onChange={() => onChange(option)} />
+            <span className="inline-flex min-h-9 items-center rounded-lg border border-border px-3 text-sm text-muted hover:bg-hover peer-focus-visible:ring-2 peer-focus-visible:ring-accent peer-checked:border-accent peer-checked:bg-accent-subtle peer-checked:text-accent">
+              {t(`auth.${option}`)}
+            </span>
+          </label>
+        ))}
+      </div>
+    </fieldset>
+  );
+}
 
 export function ConnectionForm({ initial, onDone }: ConnectionFormProps) {
   const { t } = useTranslation("ssh");
@@ -33,15 +55,16 @@ export function ConnectionForm({ initial, onDone }: ConnectionFormProps) {
   const [port, setPort] = useState(String(initial?.port ?? 22));
   const [username, setUsername] = useState(initial?.username ?? "");
   const [password, setPassword] = useState("");
-  const [keyMode, setKeyMode] = useState<KeyMode>(initial?.has_key ? "keep" : "none");
+  const [mode, setMode] = useState<AuthMode>(initial?.has_key ? "keep" : "password");
   const [keyPath, setKeyPath] = useState("");
   const [keyText, setKeyText] = useState("");
   const [keyFile, setKeyFile] = useState<File | null>(null);
   const [passphrase, setPassphrase] = useState("");
   const [description, setDescription] = useState(initial?.description ?? "");
 
-  function changeKeyMode(mode: KeyMode) {
-    setKeyMode(mode);
+  function changeMode(next: AuthMode) {
+    setMode(next);
+    setPassword("");
     setKeyPath("");
     setKeyText("");
     setKeyFile(null);
@@ -50,16 +73,20 @@ export function ConnectionForm({ initial, onDone }: ConnectionFormProps) {
 
   const hasCredential = {
     keep: !!initial?.has_key,
-    none: !!initial?.has_password || !!password.trim(),
+    password: !!initial?.has_password || !!password.trim(),
     path: !!keyPath.trim(),
     paste: !!keyText.trim(),
     upload: keyFile !== null,
-  }[keyMode];
+  }[mode];
 
-  async function keyFields(): Promise<Pick<SshConnectionCreateRequest, "key_path" | "private_key" | "passphrase">> {
-    if (keyMode === "keep") return { passphrase: passphrase || undefined };
-    if (keyMode === "none") return initial?.has_key ? { key_path: "", private_key: "", passphrase: "" } : {};
-    if (keyMode === "path") return { key_path: keyPath.trim(), passphrase };
+  async function authFields(): Promise<Pick<SshConnectionCreateRequest, "password" | "key_path" | "private_key" | "passphrase">> {
+    if (mode === "password") {
+      const clearKey = initial?.has_key ? { key_path: "", private_key: "", passphrase: "" } : {};
+      return { ...clearKey, password: password || undefined };
+    }
+    if (mode === "keep") return { passphrase: passphrase || undefined };
+    const keyOptions = { passphrase, password: initial?.has_password ? "" : undefined };
+    if (mode === "path") return { ...keyOptions, key_path: keyPath.trim() };
 
     const source = keyFile ?? new Blob([keyText]);
     if (source.size > maxKeyBytes) throw new Error(t("messages.keyTooLarge"));
@@ -67,7 +94,7 @@ export function ConnectionForm({ initial, onDone }: ConnectionFormProps) {
     if (!/^-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----/.test(content) || !content.endsWith("PRIVATE KEY-----")) {
       throw new Error(t("messages.invalidKey"));
     }
-    return { private_key: content, passphrase };
+    return { ...keyOptions, private_key: content };
   }
 
   const saveMutation = useMutation({
@@ -78,9 +105,8 @@ export function ConnectionForm({ initial, onDone }: ConnectionFormProps) {
         host: host.trim(),
         port: parseInt(port, 10) || 22,
         username: username.trim(),
-        password: password || undefined,
         description: description.trim(),
-        ...await keyFields(),
+        ...await authFields(),
       };
       if (initial) await sshApi.update(initial.name, data);
       else await sshApi.create(data);
@@ -110,57 +136,45 @@ export function ConnectionForm({ initial, onDone }: ConnectionFormProps) {
         onChange={() => { if (saveMutation.isError) saveMutation.reset(); }}>
         <div>
           <label htmlFor="ssh-name" className="block text-sm font-medium text-heading mb-1.5">{t("fields.name")}</label>
-          <input id="ssh-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="prod-web" className={inputCls} />
+          <Input id="ssh-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="prod-web" />
         </div>
         <div>
           <label htmlFor="ssh-host" className="block text-sm font-medium text-heading mb-1.5">{t("fields.host")}</label>
-          <input id="ssh-host" value={host} onChange={(e) => setHost(e.target.value)} placeholder="192.168.1.10" className={inputCls} />
+          <Input id="ssh-host" value={host} onChange={(e) => setHost(e.target.value)} placeholder="192.168.1.10" />
         </div>
         <div>
           <label htmlFor="ssh-port" className="block text-sm font-medium text-heading mb-1.5">{t("fields.port")}</label>
-          <input id="ssh-port" value={port} onChange={(e) => setPort(e.target.value)} type="number" placeholder="22" className={inputCls} />
+          <Input id="ssh-port" value={port} onChange={(e) => setPort(e.target.value)} type="number" placeholder="22" />
         </div>
         <div>
           <label htmlFor="ssh-username" className="block text-sm font-medium text-heading mb-1.5">{t("fields.username")}</label>
-          <input id="ssh-username" value={username} onChange={(e) => setUsername(e.target.value)} placeholder="root" className={inputCls} />
+          <Input id="ssh-username" value={username} onChange={(e) => setUsername(e.target.value)} placeholder="root" />
         </div>
-        <div>
-          <label htmlFor="ssh-password" className="block text-sm font-medium text-heading mb-1.5">{t("fields.password")}</label>
-          <input
-            id="ssh-password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            type="password"
-            autoComplete="new-password"
-            placeholder={initial?.has_password ? t("fields.passwordKeepHint") : t("fields.passwordPlaceholder")}
-            className={inputCls}
-          />
-        </div>
-        <div>
+        <div className="md:col-span-2">
           <label htmlFor="ssh-description" className="block text-sm font-medium text-heading mb-1.5">{t("fields.description")}</label>
-          <input id="ssh-description" value={description} onChange={(e) => setDescription(e.target.value)} placeholder={t("fields.descriptionPlaceholder")} className={inputCls} />
+          <Input id="ssh-description" value={description} onChange={(e) => setDescription(e.target.value)} placeholder={t("fields.descriptionPlaceholder")} />
         </div>
-        <fieldset className="min-w-0 md:col-span-2">
-          <legend className="text-sm font-medium text-heading mb-2">{t("fields.keySource")}</legend>
-          <div className="flex flex-wrap gap-2">
-            {keyModes.filter((mode) => mode !== "keep" || initial?.has_key).map((mode) => (
-              <label key={mode} className="cursor-pointer">
-                <input className="peer sr-only" name="ssh-key-source" type="radio" value={mode}
-                  checked={keyMode === mode} onChange={() => changeKeyMode(mode)} />
-                <span className="inline-flex min-h-9 items-center rounded-lg border border-border px-3 text-sm text-muted hover:bg-hover peer-focus-visible:ring-2 peer-focus-visible:ring-accent peer-checked:border-accent peer-checked:bg-accent-subtle peer-checked:text-accent">
-                  {mode === "none" && initial?.has_key ? t("keyMode.remove") : t(`keyMode.${mode}`)}
-                </span>
-              </label>
-            ))}
+        <AuthOptions name="ssh-auth" legend={t("fields.authMethod")} options={["password", "key"] as const}
+          value={mode === "password" ? "password" : "key"}
+          onChange={(method) => changeMode(method === "password" ? "password" : initial?.has_key ? "keep" : "path")} />
+        {mode === "password" ? (
+          <div>
+            <label htmlFor="ssh-password" className="block text-sm font-medium text-heading mb-1.5">{t("fields.password")}</label>
+            <Input id="ssh-password" value={password} onChange={(e) => setPassword(e.target.value)}
+              type="password" autoComplete="new-password"
+              placeholder={initial?.has_password ? t("fields.passwordKeepHint") : t("fields.passwordPlaceholder")} />
           </div>
-        </fieldset>
-        {keyMode === "path" && (
+        ) : (
+          <AuthOptions name="ssh-key-source" legend={t("fields.keySource")} value={mode}
+            options={keySources.filter((source) => source !== "keep" || initial?.has_key)} onChange={changeMode} />
+        )}
+        {mode === "path" && (
           <div>
             <label htmlFor="ssh-path" className="block text-sm font-medium text-heading mb-1.5">{t("fields.keyPath")}</label>
-            <input id="ssh-path" value={keyPath} onChange={(e) => setKeyPath(e.target.value)} placeholder="~/.ssh/id_rsa" className={inputCls} />
+            <Input id="ssh-path" value={keyPath} onChange={(e) => setKeyPath(e.target.value)} placeholder="~/.ssh/id_rsa" />
           </div>
         )}
-        {keyMode === "paste" && (
+        {mode === "paste" && (
           <div className="md:col-span-2">
             <label htmlFor="ssh-key" className="block text-sm font-medium text-heading mb-1.5">{t("fields.keyText")}</label>
             <Textarea id="ssh-key" rows={5} autoComplete="off" spellCheck={false} autoCapitalize="off"
@@ -169,7 +183,7 @@ export function ConnectionForm({ initial, onDone }: ConnectionFormProps) {
               placeholder={t("fields.keyTextPlaceholder")} />
           </div>
         )}
-        {keyMode === "upload" && (
+        {mode === "upload" && (
           <div className="min-w-0">
             <label htmlFor="ssh-key-file" className="block text-sm font-medium text-heading mb-1.5">{t("fields.keyFile")}</label>
             <input id="ssh-key-file" type="file" className="peer sr-only"
@@ -180,18 +194,19 @@ export function ConnectionForm({ initial, onDone }: ConnectionFormProps) {
             </label>
           </div>
         )}
-        {keyMode !== "none" && (
+        {mode !== "password" && (
           <div>
             <label htmlFor="ssh-passphrase" className="block text-sm font-medium text-heading mb-1.5">{t("fields.passphrase")}</label>
-            <input id="ssh-passphrase" value={passphrase} onChange={(e) => setPassphrase(e.target.value)}
-              type="password" autoComplete="new-password" className={inputCls}
-              placeholder={keyMode === "keep" ? t("fields.passwordKeepHint") : t("fields.passphrasePlaceholder")} />
+            <Input id="ssh-passphrase" value={passphrase} onChange={(e) => setPassphrase(e.target.value)}
+              type="password" autoComplete="new-password"
+              placeholder={mode === "keep" ? t("fields.passwordKeepHint") : t("fields.passphrasePlaceholder")} />
           </div>
         )}
       </fieldset>
       <div className="space-y-1 text-xs leading-relaxed text-muted mt-3">
-        {(keyMode === "paste" || keyMode === "upload") && <p>{t("form.importHint")}</p>}
-        <p>{t("form.authHint")}</p>
+        {mode === "password" && initial?.has_key && <p>{t("form.removeKeyHint")}</p>}
+        {mode !== "password" && mode !== "keep" && initial?.has_password && <p>{t("form.removePasswordHint")}</p>}
+        {(mode === "paste" || mode === "upload") && <p>{t("form.importHint")}</p>}
         {initial?.status === "connected" && <p>{t("form.reconnectHint")}</p>}
       </div>
       {saveMutation.isError && (

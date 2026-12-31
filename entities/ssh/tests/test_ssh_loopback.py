@@ -14,9 +14,10 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
+from core.entity import EntityRegistry
 from core.lifecycle import Lifecycle
 from entities import _terminal
-from entities.ssh import router, tools
+from entities.ssh import register_lifecycle, router, tools
 from entities.ssh.manager import SshConnectionManager
 from entities.ssh.store import SshConfigStore
 
@@ -81,6 +82,41 @@ async def local_ssh(tmp_path: Path):
             await manager.close_all()
 
 
+async def test_lifecycle_restores_only_open_connections_without_replaying_commands(
+    local_ssh: tuple[SshConnectionManager, list[str]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager, calls = local_ssh
+    config = str(tmp_path / "ssh.json")
+    port = manager.list_statuses()[0]["port"]
+    await manager.save_profile({"name": "unused", "host": "127.0.0.1", "port": port, "username": "test", "password": "unused"})
+    await manager.execute("once", name="local")
+    await manager.close_all()
+    restored = SshConnectionManager(SshConfigStore(config))
+    monkeypatch.setattr("entities.ssh.manager.get_ssh_manager", lambda: restored)
+    monkeypatch.setattr(tools, "get_ssh_manager", lambda: restored)
+    Lifecycle.reset()
+    try:
+        register_lifecycle()
+        with monkeypatch.context() as patch:
+            patch.setattr(EntityRegistry, "group_has_enabled_tools", lambda group: False)
+            assert await Lifecycle.start_one("ssh_manager")
+            assert not restored._restoring
+        monkeypatch.setattr(EntityRegistry, "group_has_enabled_tools", lambda group: group == "ssh")
+        assert await Lifecycle.start_one("ssh_manager")
+        assert set(restored._restoring) == {"local"}
+        await asyncio.gather(*restored._restoring.values())
+        assert [item["status"] for item in restored.list_statuses()] == ["connected", "disconnected"]
+        assert len(calls) == 1
+        assert json.loads(await tools.ssh_disconnect("local"))["ok"]
+    finally:
+        await Lifecycle.shutdown_all()
+        Lifecycle.reset()
+    reopened = SshConnectionManager(SshConfigStore(config))
+    reopened.start()
+    assert not reopened._restoring
+    assert not any(item["auto_connect"] for item in reopened.list_statuses())
+
+
 async def test_imported_key_and_path_authenticate_after_profile_changes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -96,6 +132,8 @@ async def test_imported_key_and_path_authenticate_after_profile_changes(
     manager = SshConnectionManager(store)
     monkeypatch.setattr(router, "get_ssh_store", lambda: store)
     monkeypatch.setattr(router, "get_ssh_manager", lambda: manager)
+    monkeypatch.setattr(tools, "get_ssh_store", lambda: store)
+    monkeypatch.setattr(tools, "get_ssh_manager", lambda: manager)
     app = FastAPI()
     app.include_router(router.build_router())
     async with await asyncssh.create_server(
@@ -117,7 +155,19 @@ async def test_imported_key_and_path_authenticate_after_profile_changes(
             assert (await reloaded.load_private_key(saved["key_ref"])).public_data == key.public_data
             assert "SSH_TEST_PHRASE" not in Path(config).read_text(encoding="utf-8")
             connected = await api.post(f"{path}/connect")
-            assert connected.json()["status"] == "connected"
+            assert connected.json()["status"] == "connected" and connected.json()["auto_connect"]
+            await manager.close_all()
+            store = SshConfigStore(config, user_dir=user_dir)
+            manager = SshConnectionManager(store)
+            manager.start()
+            await asyncio.gather(*manager._restoring.values())
+            assert manager.list_statuses()[0]["status"] == "connected"
+            other_host = {"name": "test", "host": "other", "username": "test", "password": "attempt"}
+            duplicate = await api.post("/connections", json=other_host)
+            tool_duplicate = json.loads(await tools.ssh_add("test", "other", "test", password="attempt"))
+            assert duplicate.status_code == 409 and duplicate.json()["detail"] == tool_duplicate["error"]
+            assert store.get("test") == {**saved, "auto_connect": True}
+            assert (await store.load_private_key(saved["key_ref"])).public_data == key.public_data
             edited = await api.put(path, json={"description": "edited", "private_key": None, "key_path": None})
             assert edited.json()["status"] == "connected"
             invalid = await api.put(path, json={"passphrase": "wrong test phrase"})

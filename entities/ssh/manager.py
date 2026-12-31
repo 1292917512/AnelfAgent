@@ -12,8 +12,8 @@
 
 状态变更经模块级订阅者队列广播，router.py 的 SSE 端点消费。
 
-模型可见：工具结果保留退出状态、诊断输出首尾、登录身份及本会话的目录跟踪事实，超时标明结果未知。
-Token 影响：每次结果增加少量执行元数据，失败时附有界摘要与核查指引。
+模型可见：连接快照以 auto_connect 标记启动恢复意愿。工具结果保留退出状态、诊断输出首尾、登录身份及本会话的目录跟踪事实。
+Token 影响：每个连接快照增加一个布尔字段，约数个 token，失败时附有界摘要与核查指引。
 缓存影响：仅工具结果与既有动态态势更新，不修改稳定前缀，无额外远端探测。
 """
 
@@ -210,6 +210,7 @@ class ManagedConnection:
             "username": profile.get("username", "") if profile else "",
             "description": profile.get("description", "") if profile else "",
             "status": self.status,
+            "auto_connect": bool(profile and profile.get("auto_connect") is True),
             "proxy_mode": self.proxy_mode,
             "last_error": self.last_error,
             "connected_at": self.connected_at,
@@ -269,6 +270,7 @@ class SshConnectionManager:
         self._store = store or get_ssh_store()
         self._connections: Dict[str, ManagedConnection] = {}
         self._locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        self._restoring: dict[str, asyncio.Task[None]] = {}
 
     # ------------------------------------------------------------------
     # 内部工具
@@ -321,6 +323,32 @@ class SshConnectionManager:
     # 连接生命周期
     # ------------------------------------------------------------------
 
+    def start(self) -> None:
+        """后台恢复上次开启的连接，限制同时握手数，不阻塞其他组件启动。"""
+        slots = asyncio.Semaphore(4)
+        for profile in self._store.list_profiles():
+            name = profile["name"]
+            if profile.get("auto_connect") is True and name not in self._restoring:
+                self._restoring[name] = asyncio.create_task(self._restore(name, slots), name=f"ssh.restore.{name}")
+
+    async def _restore(self, name: str, slots: asyncio.Semaphore) -> None:
+        """按当前网络策略恢复一条连接，单个主机离线不影响其他连接。"""
+        try:
+            async with slots:
+                await self.connect(name)
+        except Exception as exc:
+            log(f"SSH 启动恢复失败: {name} - {exc}", "WARNING", tag="SSH")
+        finally:
+            self._restoring.pop(name, None)
+
+    async def _cancel_restore(self, *names: str) -> None:
+        """取消正在等待或握手的启动任务，避免主动断开后连接重新上线。"""
+        tasks = [task for name in names if (task := self._restoring.pop(name, None))]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     async def connect(self, name: str, proxy_mode: ProxyMode | None = None) -> Dict[str, Any]:
         """建立连接（已连接则直接返回），返回状态快照。"""
         requested = proxy_mode if proxy_mode is not None else str(ConfigManager.get("ssh_proxy_mode", "direct"))
@@ -344,6 +372,14 @@ class SshConnectionManager:
             _broadcast_status(self, name, "status")
             try:
                 conn = await self._create_connection(profile, route)
+                if profile.get("auto_connect") is not True:
+                    try:
+                        await self._store.set_auto_connect(name, True)
+                    except (Exception, asyncio.CancelledError):
+                        conn.close()
+                        await conn.wait_closed()
+                        raise
+                    profile["auto_connect"] = True
             except asyncio.CancelledError:
                 managed.status = STATUS_CONNECTED if managed.conn is not None else STATUS_DISCONNECTED
                 _broadcast_status(self, name, "status")
@@ -433,7 +469,16 @@ class SshConnectionManager:
         raise ConnectionError(f"无法连接 SSH 目标 {host}:{port}")
 
     async def disconnect(self, name: str) -> None:
-        """主动断开连接（未连接则无操作）。"""
+        """主动断开同时取消以后启动时的恢复，即使当前主机已离线。"""
+        await self._cancel_restore(name)
+        async with self._get_lock(name):
+            try:
+                await self._store.set_auto_connect(name, False)
+            finally:
+                await self._close_connection(name)
+
+    async def _close_connection(self, name: str) -> None:
+        """仅释放连接池中的会话，不改动启动设置。"""
         managed = self._connections.get(name)
         if managed is None:
             return
@@ -442,6 +487,7 @@ class SshConnectionManager:
         if managed.conn is None and not managed.routes:
             managed.status = STATUS_DISCONNECTED
             managed.last_error = ""
+            _broadcast_status(self, name, "status")
             return
         connections = set(managed.routes.values())
         if managed.conn is not None:
@@ -460,9 +506,10 @@ class SshConnectionManager:
         log(f"SSH 已断开: {name}", tag="SSH")
 
     async def close_all(self) -> None:
-        """关闭所有连接（进程退出时由 Lifecycle 调用）。"""
+        """停机时先回收启动任务，再关闭连接，保留下一次启动的恢复设置。"""
+        await self._cancel_restore(*self._restoring)
         for name in list(self._connections):
-            await self.disconnect(name)
+            await self._close_connection(name)
 
     # ------------------------------------------------------------------
     # 命令执行与文件传输
@@ -753,28 +800,28 @@ class SshConnectionManager:
     # 配置变更（委托 store，清理关联连接状态）
     # ------------------------------------------------------------------
 
-    async def save_profile(
-        self, fields: dict[str, Any], *, update_name: str = "", create_only: bool = False,
-    ) -> dict[str, Any]:
-        """与建连互斥地保存配置，变更目标或凭据后使各路由的旧会话失效。"""
+    async def save_profile(self, fields: dict[str, Any], *, update_name: str = "") -> dict[str, Any]:
+        """仅指定 update_name 才编辑，变更目标或凭据后使各路由的旧会话失效。"""
         name = update_name or str(fields["name"]).strip()
         async with self._get_lock(name):
             existing = self._store.get(name)
             if update_name and existing is None:
                 raise KeyError(name)
-            profile = await self._store.save(fields, rename_from=update_name, create_only=create_only)
+            profile = await self._store.save(fields, rename_from=update_name)
             if name != profile["name"]:
                 await self.forget(name)
             elif existing and any(
                 existing.get(key, "") != profile.get(key, "")
                 for key in ("host", "port", "username", "password", "key_path", "key_ref", "passphrase")
             ):
-                await self.disconnect(name)
+                await self._cancel_restore(name)
+                await self._close_connection(name)
             return profile
 
     async def forget(self, name: str) -> None:
         """断开连接并移出连接池（不改动 store 配置，供重命名等场景）。"""
-        await self.disconnect(name)
+        await self._cancel_restore(name)
+        await self._close_connection(name)
         self._connections.pop(name, None)
 
     async def remove_profile(self, name: str) -> bool:

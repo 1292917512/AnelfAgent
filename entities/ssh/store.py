@@ -33,7 +33,7 @@ class SshConfigStore:
     """SSH 连接配置的内存缓存 + 文件持久化。
 
     连接条目为 Dict[str, Any]，字段：name/host/port/username/password/
-    key_path/key_ref/description/created_at/updated_at。仅外部路径可附带 passphrase。
+    key_path/key_ref/auto_connect/description/created_at/updated_at。仅外部路径可附带 passphrase。
     """
 
     def __init__(self, path: str = "", *, user_dir: Path | None = None) -> None:
@@ -181,29 +181,25 @@ class SshConfigStore:
             return "密码与私钥至少提供一项"
         return None
 
-    async def save(
-        self, profile: Dict[str, Any], *, rename_from: str = "", create_only: bool = False,
-    ) -> Dict[str, Any]:
-        """新增或更新连接配置，校验失败抛 ValueError。
+    async def save(self, profile: Dict[str, Any], *, rename_from: str = "") -> Dict[str, Any]:
+        """新增时拒绝同名连接，只有明确指定原连接名时才更新。
 
         Args:
             profile: 连接配置字段字典（name 为目标名称）。
-            rename_from: 更新时的原名称，保留未指定的字段。
-            create_only: 仅新增，在写锁内检查目标名称，避免覆盖并发重命名的连接。
+            rename_from: 编辑时的原名称，即使名称不变也需传入。
         """
         async with self._lock:
             self._ensure_loaded()
             name = str(profile.get("name", rename_from)).strip()
             source_key = rename_from or name
             existing = self._profiles.get(source_key)
-            if create_only and name in self._profiles:
+            if not rename_from and existing is not None:
                 raise FileExistsError(f"连接名已存在: {name}")
             if existing is None and rename_from:
                 raise ValueError(f"原连接不存在: {rename_from}")
             if rename_from and rename_from != name and name in self._profiles:
                 raise ValueError(f"连接名已存在: {name}")
-            if rename_from and existing:
-                profile = self._merge(existing, profile)
+            profile = self._merge(existing or {}, profile)
 
             error = self.validate(profile)
             if error:
@@ -224,6 +220,10 @@ class SshConfigStore:
                 "created_at": existing.get("created_at", now_ms) if existing else now_ms,
                 "updated_at": now_ms,
             }
+            entry["auto_connect"] = bool(
+                existing and existing.get("auto_connect") is True
+                and all(entry[k] == existing.get(k) for k in ("host", "port", "username"))
+            )
             ref = await self._keys.prepare(ref, str(profile.get("private_key") or ""), profile.get("passphrase"))
             if ref:
                 entry["key_ref"] = ref
@@ -238,13 +238,29 @@ class SshConfigStore:
 
     @staticmethod
     def _merge(existing: dict[str, Any], updates: dict[str, Any]) -> dict[str, Any]:
-        """保留缺省字段，更换私钥来源时解除另一来源的绑定。"""
+        """切换凭据时只保留所选方式，普通编辑不改动旧配置中的凭据。"""
         profile = {**existing, **updates}
-        if "private_key" in updates or str(updates.get("key_path") or "").strip():
+        key_path = str(updates.get("key_path") or "").strip()
+        if "private_key" in updates or key_path:
             profile.pop("key_ref", None)
-        if updates.get("private_key") and "key_path" not in updates:
-            profile["key_path"] = ""
+        if updates.get("private_key") or key_path:
+            profile["password"] = updates.get("password", "")
+            profile["key_path"] = key_path
+            if updates.get("private_key") or key_path != existing.get("key_path"):
+                profile["passphrase"] = updates.get("passphrase", "")
+        if updates.get("password") and (profile.get("private_key") or profile.get("key_path") or profile.get("key_ref")):
+            raise ValueError("密码和私钥只能选择一种认证方式")
         return profile
+
+    async def set_auto_connect(self, name: str, enabled: bool) -> None:
+        """仅在启动连接意愿变化时落盘，保留连接配置、凭据和编辑时间。"""
+        async with self._lock:
+            self._ensure_loaded()
+            profile = self._profiles.get(name)
+            if profile is None or (profile.get("auto_connect") is True) == enabled:
+                return
+            updated = {**profile, "auto_connect": enabled}
+            self._commit({**self._profiles, name: updated}, self._default)
 
     async def delete(self, name: str) -> bool:
         """删除连接配置，返回是否存在并删除成功。"""

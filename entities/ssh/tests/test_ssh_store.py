@@ -55,7 +55,10 @@ class TestSaveAndGet:
 
     async def test_update_preserves_created_at(self, store: SshConfigStore, profile: dict) -> None:
         first = await store.save(profile)
-        updated = await store.save({**profile, "host": "10.0.0.1"})
+        with pytest.raises(FileExistsError):
+            await store.save({**profile, "host": "10.0.0.1"})
+        assert store.get("web") == first
+        updated = await store.save({"host": "10.0.0.1"}, rename_from="web")
         assert updated["host"] == "10.0.0.1"
         assert updated["created_at"] == first["created_at"]
 
@@ -71,9 +74,10 @@ class TestValidation:
             {"port": 0},                        # 端口过小
             {"port": 70000},                    # 端口过大
             {"password": "", "key_path": ""},   # 无任何凭据
-            {"private_key": "ssh-ed25519 public-key"},
-            {"private_key": "x" * (64 * 1024 + 1)},
-            {"key_path": "id_rsa", "private_key": "conflict"},
+            {"key_path": "id_rsa", "password": "password"},
+            {"password": "", "private_key": "ssh-ed25519 public-key"},
+            {"password": "", "private_key": "x" * (64 * 1024 + 1)},
+            {"password": "", "key_path": "id_rsa", "private_key": "conflict"},
         ],
     )
     async def test_invalid_profile_raises(self, store: SshConfigStore, profile: dict, override: dict) -> None:
@@ -90,16 +94,39 @@ class TestValidation:
         manager = SshConnectionManager(store)
         monkeypatch.setattr(tools, "get_ssh_manager", lambda: manager)
         monkeypatch.setattr(tools, "get_ssh_store", lambda: store)
-        key = asyncssh.generate_private_key("ssh-ed25519").export_private_key().decode()
-        result = await tools.ssh_add("web", "host", "user", private_key=key, password="test password")
+        generated = asyncssh.generate_private_key("ssh-ed25519")
+        key = generated.export_private_key().decode()
+        mixed = await tools.ssh_add("web", "host", "user", private_key=key, password="test password")
+        assert json.loads(mixed)["cause"] == "param" and store.get("web") is None
+        assert key.splitlines()[1] not in mixed and "test password" not in mixed
+        result = await tools.ssh_add("web", "host", "user", private_key=key)
         saved = store.get("web")
         assert json.loads(result)["ok"] and saved and saved["key_ref"] and "private_key" not in saved
         for output in (result, tools.ssh_list()):
             assert key.splitlines()[1] not in output and "test password" not in output
             assert saved["key_ref"] not in output
-        failed = await tools.ssh_add("web", "host", "user", private_key="invalid key material")
+        failed = await tools.ssh_add("invalid", "host", "user", private_key="invalid key material")
         assert json.loads(failed)["cause"] == "param" and "invalid key material" not in failed
+        duplicate = json.loads(await tools.ssh_add(" web ", "other", "user", password="test password"))
+        assert duplicate["cause"] == "state" and not duplicate["retryable"] and "已存在" in duplicate["error"]
         assert store.get("web") == saved
+        assert (await store.load_private_key(saved["key_ref"])).public_data == generated.public_data
+
+    async def test_switch_authentication_removes_only_previous_credentials(
+        self, store: SshConfigStore, profile: dict, tmp_path: Path,
+    ) -> None:
+        await store.save(profile)
+        path = await store.save({"key_path": "~/.ssh/demo", "passphrase": "path phrase"}, rename_from="web")
+        assert not path["password"] and path["passphrase"] == "path phrase"
+        key = asyncssh.generate_private_key("ssh-ed25519").export_private_key().decode()
+        imported = await store.save({"private_key": key}, rename_from="web")
+        assert not imported["key_path"] and not imported["password"] and "passphrase" not in imported
+        blob = tmp_path / "local-user" / "ssh" / (imported["key_ref"] + ".bin")
+        with pytest.raises(ValueError):
+            await store.save({"private_key": "", "password": ""}, rename_from="web")
+        assert blob.exists() and store.get("web") == imported
+        password = await store.save({"private_key": "", "key_path": "", "password": "new"}, rename_from="web")
+        assert password["password"] == "new" and "key_ref" not in password and not blob.exists()
 
 
 class TestDefault:
@@ -126,7 +153,7 @@ class TestRename:
             {"name": "db", "private_key": key.export_private_key().decode()}, update_name="web",
         ))
         with pytest.raises(FileExistsError):
-            await asyncio.gather(rename, manager.save_profile({**profile, "name": "db"}, create_only=True))
+            await asyncio.gather(rename, manager.save_profile({**profile, "name": "db"}))
         renamed = await rename
         assert store.get("db") == renamed and store.get("web") is None
         assert (await store.load_private_key(renamed["key_ref"])).public_data == key.public_data
@@ -240,7 +267,10 @@ class TestPersistence:
         self, store: SshConfigStore, tmp_path: Path, profile: dict, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         key = asyncssh.generate_private_key("ssh-ed25519").export_private_key().decode()
-        entry = await store.save({**profile, "private_key": key})
+        legacy = {"connections": [{**profile, "private_key": key}]}
+        (tmp_path / "connections.json").write_text(json.dumps(legacy), encoding="utf-8")
+        entry = await store.save({"description": "edited"}, rename_from="web")
+        assert entry["password"] == profile["password"]
         blob = tmp_path / "local-user" / "ssh" / (entry["key_ref"] + ".bin")
         blob.write_bytes(b"invalid")
         manager = SshConnectionManager(store)
@@ -256,7 +286,7 @@ class TestPersistence:
         result = json.loads(await tools.ssh_connect("web", "direct"))
         assert result["cause"] == "state" and not result["retryable"]
         updated = await manager.save_profile({"private_key": key}, update_name="web")
-        assert updated["key_ref"] != entry["key_ref"] and not blob.exists()
+        assert updated["key_ref"] != entry["key_ref"] and not updated["password"] and not blob.exists()
 
     async def test_env_ref_preserved_raw(self, tmp_path) -> None:
         """密码中的 ${ENV_VAR} 引用须原样持久化，不展开。"""

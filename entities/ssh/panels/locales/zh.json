@@ -16,6 +16,7 @@
     "empty": "暂无连接配置，点击右上角「添加」开始",
     "default": "默认",
     "connected": "已连接",
+    "autoConnect": "启动时自动连接",
     "connecting": "连接中",
     "disconnected": "未连接",
     "error": "异常"
@@ -25,10 +26,11 @@
     "host": "主机地址",
     "port": "端口",
     "username": "用户名",
-    "password": "密码",
+    "authMethod": "认证方式",
+    "password": "登录密码",
     "passwordPlaceholder": "登录密码（支持 ${ENV_VAR}）",
     "passwordKeepHint": "留空保持不变",
-    "keySource": "私钥",
+    "keySource": "私钥来源",
     "keyPath": "Agent 所在机器的私钥路径",
     "keyText": "私钥内容",
     "keyTextPlaceholder": "粘贴完整私钥，包含 BEGIN 和 END 两行",
@@ -38,10 +40,10 @@
     "description": "描述",
     "descriptionPlaceholder": "用途说明，如：生产 Web 服务器"
   },
-  "keyMode": {
+  "auth": {
+    "password": "密码",
+    "key": "私钥",
     "keep": "保留已保存的私钥",
-    "none": "仅用密码",
-    "remove": "移除私钥并使用密码",
     "path": "私钥路径",
     "paste": "粘贴私钥",
     "upload": "上传私钥文件"
@@ -49,7 +51,8 @@
   "form": {
     "createTitle": "新增连接",
     "editTitle": "编辑连接",
-    "authHint": "密码和私钥至少填一项。同时填写时仅使用私钥。密码和私钥口令可用 ${ENV_VAR} 引用环境变量。",
+    "removeKeyHint": "保存后将移除此连接的私钥。通过路径引用的原文件会保留。",
+    "removePasswordHint": "保存后将移除此连接原有的登录密码。",
     "importHint": "支持 OpenSSH 或 PEM 文本私钥，最大 64 KiB。私钥和口令加密保存在运行 Agent 的本机用户目录，连接配置只保留引用。换机或更换系统用户后需重新导入。",
     "reconnectHint": "更改主机、端口、用户名或凭据会断开当前连接。"
   },
@@ -59,6 +62,7 @@
     "refresh": "刷新",
     "connect": "连接",
     "disconnect": "断开",
+    "cancelAutoConnect": "取消启动时自动连接",
     "setDefault": "设为默认",
     "edit": "编辑",
     "remove": "删除",

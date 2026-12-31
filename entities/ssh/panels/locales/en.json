@@ -16,6 +16,7 @@
     "empty": "No connections yet. Click \"Add\" in the top right to get started",
     "default": "Default",
     "connected": "Connected",
+    "autoConnect": "Reconnects on startup",
     "connecting": "Connecting",
     "disconnected": "Disconnected",
     "error": "Error"
@@ -25,10 +26,11 @@
     "host": "Host",
     "port": "Port",
     "username": "Username",
-    "password": "Password",
+    "authMethod": "Authentication method",
+    "password": "Login password",
     "passwordPlaceholder": "Login password (supports ${ENV_VAR})",
     "passwordKeepHint": "Leave empty to keep unchanged",
-    "keySource": "Private key",
+    "keySource": "Private key source",
     "keyPath": "Private key path on the Agent host",
     "keyText": "Private key content",
     "keyTextPlaceholder": "Paste the entire private key, including the BEGIN and END lines",
@@ -38,10 +40,10 @@
     "description": "Description",
     "descriptionPlaceholder": "Purpose, e.g. Production web server"
   },
-  "keyMode": {
+  "auth": {
+    "password": "Password",
+    "key": "Private key",
     "keep": "Keep saved key",
-    "none": "Password only",
-    "remove": "Remove key and use password",
     "path": "Private key path",
     "paste": "Paste private key",
     "upload": "Upload private key"
@@ -49,7 +51,8 @@
   "form": {
     "createTitle": "New Connection",
     "editTitle": "Edit Connection",
-    "authHint": "Provide a password or private key. If both are set, only the key is used. Passwords and passphrases support ${ENV_VAR} references.",
+    "removeKeyHint": "Saving removes the private key from this connection. External key files are kept.",
+    "removePasswordHint": "Saving removes the previous login password from this connection.",
     "importHint": "Use an OpenSSH or PEM text key up to 64 KiB. The Agent encrypts the key and passphrase in its local user directory. Connection settings store only a reference. Reimport the key after changing hosts or system users.",
     "reconnectHint": "Changing the host, port, username or credentials disconnects the current session."
   },
@@ -59,6 +62,7 @@
     "refresh": "Refresh",
     "connect": "Connect",
     "disconnect": "Disconnect",
+    "cancelAutoConnect": "Cancel startup reconnect",
     "setDefault": "Set as default",
     "edit": "Edit",
     "remove": "Delete",

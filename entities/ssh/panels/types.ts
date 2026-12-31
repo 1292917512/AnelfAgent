@@ -9,6 +9,7 @@ export interface SshConnection {
   username: string;
   description: string;
   status: SshStatus;
+  auto_connect: boolean;
   proxy_mode: ProxyMode;
   last_error: string;
   connected_at: number;

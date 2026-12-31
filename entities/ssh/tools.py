@@ -9,8 +9,8 @@ Model Experience:
 - 模型看到：目标不可达时建连前的 TCP 探测秒级失败并精确归因（域名解析
   失败/端口未开放/主机不可达/认证失败/握手超时）；命令执行中断开时立即
   收到结构化错误（cause=network + connection/elapsed_ms 上下文）。SFTP 分辨远端路径、权限与连接错误。
-  ssh_add 支持 private_key 参数，Web 面板导入的私钥不进入模型上下文，工具回执不含私钥正文或口令。
-- token 影响：激活时新增参数说明约数十 token，直接传入私钥时工具调用另计正文长度。
+  ssh_add 只新增连接，密码与私钥二选一，重名时提示换名或在面板编辑。Web 面板导入的私钥不进入模型上下文。
+- token 影响：激活时认证与重名说明约数十 token，直接传入私钥时工具调用另计正文长度。
 - 缓存影响：沿用按需激活的工具声明和动态工具结果，静态前缀不变。
 """
 
@@ -131,7 +131,7 @@ async def ssh_terminal(action: Action, terminal_id: str = "", command: str = "",
 @tool(name="ssh_list", group="ssh", concurrency_safe=True,
       allow_sleep=True, sleep_brief=_SLEEP_BRIEF)
 def ssh_list() -> str:
-    """列出所有 SSH 连接配置及其实时状态（含默认连接标记）。
+    """列出所有 SSH 连接及实时状态，auto_connect 表示下次启动时会尝试恢复。
 
     花名册已常态注入上下文 [SSH 远程连接]，本工具提供完整 JSON 明细
     （连接时间/最近使用时间等）。
@@ -282,7 +282,7 @@ async def ssh_download(remote_path: str, local_path: str, name: str = "", proxy_
       allow_sleep=True, sleep_brief=_SLEEP_BRIEF)
 @track_ssh_op()
 async def ssh_connect(name: str = "", proxy_mode: ProxyMode | None = None) -> str:
-    """建立 SSH 连接（连接池复用，已连接时直接返回）。
+    """建立 SSH 连接（连接池复用，已连接时直接返回）。连接成功后重启自动恢复，主动断开可取消。
 
     建连前先做秒级 TCP 探测，失败立即返回精确原因（域名解析失败 /
     端口未开放 / 主机不可达 / 认证失败 / 握手超时），不会长时间阻塞，
@@ -309,7 +309,7 @@ async def ssh_connect(name: str = "", proxy_mode: ProxyMode | None = None) -> st
       allow_sleep=True, sleep_brief=_SLEEP_BRIEF)
 @track_ssh_op()
 async def ssh_disconnect(name: str = "") -> str:
-    """断开 SSH 连接。
+    """断开 SSH 连接并取消启动时自动恢复，主机已离线时也可取消。
 
     Args:
         name: 连接名称，缺省使用默认连接
@@ -361,7 +361,7 @@ async def ssh_add(
     description: str = "",
     private_key: str = "",
 ) -> str:
-    """添加 SSH 连接配置（密码与私钥至少提供一项）。
+    """新增 SSH 连接，重名不会覆盖。密码、私钥路径、私钥内容三选一。
 
     Args:
         name: 连接名称（唯一标识，建议简短易记，如 prod-web）
@@ -369,10 +369,10 @@ async def ssh_add(
         username: 登录用户名
         password: 登录密码（支持 ${ENV_VAR} 环境变量引用，避免明文存储）
         port: 端口号，默认 22
-        key_path: Agent 所在机器的私钥文件路径，与 private_key 互斥，优先于密码
+        key_path: Agent 所在机器的私钥文件路径
         passphrase: 私钥口令（可选，支持 ${ENV_VAR} 引用）
         description: 连接用途描述（可选）
-        private_key: OpenSSH 或 PEM 私钥全文，优先于密码。建议用户在 Web 面板粘贴或上传，避免在对话中传递私钥
+        private_key: OpenSSH 或 PEM 私钥全文。建议用户在 Web 面板粘贴或上传，避免在对话中传递私钥
     """
     if error := _gate():
         return error
@@ -392,6 +392,9 @@ async def ssh_add(
             )},
             "hint": "配置已保存，使用 ssh_connect 建立连接",
         }, ensure_ascii=False)
+    except FileExistsError as e:
+        return tool_error(str(e), cause=ErrorCause.STATE, retryable=False,
+                          hint="请换用其他连接名，或在 SSH 面板编辑已有连接")
     except ValueError as e:
         return tool_error(str(e), cause=ErrorCause.PARAM)
     except Exception as e:

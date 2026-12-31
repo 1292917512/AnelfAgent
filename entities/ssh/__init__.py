@@ -120,7 +120,8 @@ register_configs_safe({
 
 
 def register_lifecycle() -> None:
-    """注册连接管理器生命周期（进程退出时关闭所有连接）。"""
+    """启动时后台恢复启用的连接，停机时先关闭终端再释放连接池。"""
+    from core.entity import EntityRegistry
     from core.lifecycle import Lifecycle
     from entities._terminal import TerminalPool
 
@@ -128,7 +129,12 @@ def register_lifecycle() -> None:
     from .tools import authorize_terminal
 
     manager = get_ssh_manager()
-    Lifecycle.register("ssh_manager", manager, cleanup=manager.close_all)
+
+    def start() -> None:
+        if EntityRegistry.group_has_enabled_tools("ssh"):
+            manager.start()
+
+    Lifecycle.register("ssh_manager", manager, on_start=start, cleanup=manager.close_all)
     terminals = TerminalPool(manager.open_terminal, authorize_terminal)
     Lifecycle.register("ssh_terminal", terminals, cleanup=terminals.close, on_tick=terminals.prune)
 
