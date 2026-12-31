@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 from pathlib import Path
-from unittest.mock import AsyncMock
+from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import asyncssh
+import httpx
 import pytest
+from fastapi import FastAPI
 
 from core.lifecycle import Lifecycle
 from entities import _terminal
-from entities.ssh import tools
+from entities.ssh import router, tools
 from entities.ssh.manager import SshConnectionManager
 from entities.ssh.store import SshConfigStore
 
@@ -25,6 +29,10 @@ class _LocalServer(asyncssh.SSHServer):
 @pytest.fixture
 async def local_ssh(tmp_path: Path):
     calls: list[str] = []
+    if sys.platform == "win32":
+        sftp_root = str(tmp_path)
+    else:
+        sftp_root = bytes(tmp_path)
 
     async def respond(process: asyncssh.SSHServerProcess[bytes]) -> None:
         command = process.command or ""
@@ -61,7 +69,7 @@ async def local_ssh(tmp_path: Path):
     async with await asyncssh.create_server(
         _LocalServer, "127.0.0.1", 0, server_host_keys=[asyncssh.generate_private_key("ssh-ed25519")],
         process_factory=respond, encoding=None, line_editor=False,
-        sftp_factory=lambda chan: asyncssh.SFTPServer(chan, chroot=tmp_path),
+        sftp_factory=lambda chan: asyncssh.SFTPServer(chan, chroot=sftp_root),
     ) as server:
         store = SshConfigStore(str(tmp_path / "ssh.json"))
         await store.save({"name": "local", "host": "127.0.0.1", "port": server.get_port(),
@@ -69,6 +77,77 @@ async def local_ssh(tmp_path: Path):
         manager = SshConnectionManager(store)
         try:
             yield manager, calls
+        finally:
+            await manager.close_all()
+
+
+async def test_imported_key_and_path_authenticate_after_profile_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """仅接受测试公钥，覆盖导入、保留、替换以及切回文件路径后的真实握手。"""
+    key = asyncssh.generate_private_key("ssh-ed25519")
+    private = key.export_private_key("pkcs8-pem", passphrase="local test phrase").decode()
+    key_path = tmp_path / "id_ed25519"
+    key.write_private_key(key_path)
+    monkeypatch.setenv("SSH_TEST_PHRASE", "local test phrase")
+    config = str(tmp_path / "connections.json")
+    user_dir = tmp_path / "local-user"
+    store = SshConfigStore(config, user_dir=user_dir)
+    manager = SshConnectionManager(store)
+    monkeypatch.setattr(router, "get_ssh_store", lambda: store)
+    monkeypatch.setattr(router, "get_ssh_manager", lambda: manager)
+    app = FastAPI()
+    app.include_router(router.build_router())
+    async with await asyncssh.create_server(
+        asyncssh.SSHServer, "127.0.0.1", 0, server_host_keys=[asyncssh.generate_private_key("ssh-ed25519")],
+        authorized_client_keys=asyncssh.import_authorized_keys(key.export_public_key().decode()),
+    ) as server, httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as api:
+        path = "/connections/test"
+        try:
+            incomplete = await api.post("/connections", json={"private_key": private, "passphrase": "test phrase"})
+            assert incomplete.status_code == 422 and "test phrase" not in incomplete.text
+            created = await api.post("/connections", json={
+                "name": "test", "host": "127.0.0.1", "port": server.get_port(), "username": "test",
+                "private_key": "\ufeff" + private.replace("\n", "\r\n"), "passphrase": "${SSH_TEST_PHRASE}",
+            })
+            assert created.status_code == 200 and created.json()["has_key"] and not created.json()["has_password"]
+            reloaded = SshConfigStore(config, user_dir=user_dir)
+            saved = reloaded.get("test")
+            assert saved and "private_key" not in saved and "passphrase" not in saved
+            assert (await reloaded.load_private_key(saved["key_ref"])).public_data == key.public_data
+            assert "SSH_TEST_PHRASE" not in Path(config).read_text(encoding="utf-8")
+            connected = await api.post(f"{path}/connect")
+            assert connected.json()["status"] == "connected"
+            edited = await api.put(path, json={"description": "edited", "private_key": None, "key_path": None})
+            assert edited.json()["status"] == "connected"
+            invalid = await api.put(path, json={"passphrase": "wrong test phrase"})
+            assert invalid.status_code == 400 and "wrong test phrase" not in invalid.text
+            before_failure = store.get("test")
+            with monkeypatch.context() as patch:
+                patch.setattr(store, "_write", Mock(side_effect=OSError("local write failed")))
+                failed = await api.put(path, json={"private_key": private, "passphrase": "local test phrase"})
+                assert failed.status_code == 503 and "local test phrase" not in failed.text
+                assert store.get("test") == before_failure
+            snapshot = manager.get_snapshot("test")
+            assert snapshot and snapshot["status"] == "connected"
+            for response in (incomplete, created, connected, edited, invalid, failed, await api.get("/connections")):
+                assert private.splitlines()[1] not in response.text
+                assert not any(field in response.text for field in ('"private_key"', '"passphrase"', '"key_path"', '"key_ref"'))
+
+            updated = await api.put(path, json={"key_path": str(key_path), "passphrase": ""})
+            assert updated.json()["status"] == "disconnected" and updated.json()["has_key"]
+            by_path = store.get("test")
+            assert by_path and "key_ref" not in by_path and not list((user_dir / "ssh").glob("*.bin"))
+            assert (await manager.connect("test"))["status"] == "connected"
+            other = asyncssh.generate_private_key("ssh-ed25519").export_private_key().decode().strip()
+            replaced = await api.put(path, json={"private_key": other})
+            by_content = store.get("test")
+            assert replaced.json()["status"] == "disconnected" and by_content and not by_content["key_path"]
+            with pytest.raises(PermissionError):
+                await manager.connect("test")
+            removed = await api.put(path, json={"private_key": "", "password": "test password"})
+            assert removed.json()["has_password"] and not removed.json()["has_key"]
+            assert key_path.is_file() and not list((user_dir / "ssh").glob("*.bin"))
         finally:
             await manager.close_all()
 
@@ -155,8 +234,9 @@ async def test_shared_transport_uses_the_directory_of_the_requested_scope(local_
     token = bind_scope(first)
     try:
         await manager.execute("build")
-        assert "/project" in (await provider.provide(first)).content
-        assert "/project" not in (await provider.provide(second)).content
+        first_view, second_view = await provider.provide(first), await provider.provide(second)
+        assert first_view and first_view.content and "/project" in first_view.content
+        assert second_view and second_view.content and "/project" not in second_view.content
         assert manager.get_snapshot("local")["work_dir"] == "/project"
     finally:
         reset_scope(token)
@@ -186,7 +266,7 @@ async def test_interactive_ssh_reuses_only_its_channel_and_never_replays(local_s
     monkeypatch.setattr(tools, "get_ssh_manager", lambda: manager)
     monkeypatch.setitem(Lifecycle._instances, "ssh_terminal", pool)
 
-    async def call(action: str, key: str = "", **args):
+    async def call(action: _terminal.Action, key: str = "", **args: Any) -> dict[str, Any]:
         return json.loads(await tools.ssh_terminal(action, key, **args))
 
     try:
@@ -198,7 +278,7 @@ async def test_interactive_ssh_reuses_only_its_channel_and_never_replays(local_s
         assert (await call("read", key, wait_ms=0))["output"] == ""
         assert "interrupt" in (await call("interrupt", key))["output"]
         assert (await call("send", key, command="exit"))["shell_exit_code"] == 9
-        assert permit.await_args.args[1]["name"] == "local"
+        assert permit.await_args and permit.await_args.args[1]["name"] == "local"
         assert (await call("close", key))["ok"]
         assert (await manager.execute("wait-for-eof"))["ok"]
 

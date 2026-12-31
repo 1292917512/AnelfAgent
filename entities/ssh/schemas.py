@@ -1,7 +1,7 @@
 """SSH 实体的 Web API 数据模型。
 
-所有出站模型一律不含凭据（password/passphrase），仅暴露连接元信息与实时状态。
-入站模型对密码字段做可选处理（更新时留空表示保持不变）。
+所有出站模型一律不含凭据，仅暴露连接元信息与实时状态。
+入站凭据更新时缺省或 null 表示保留，空字符串表示清空。
 """
 
 from __future__ import annotations
@@ -45,22 +45,24 @@ class ConnectionCreateRequest(BaseModel):
     host: str = Field(..., min_length=1)
     port: int = Field(22, ge=1, le=65535)
     username: str = Field(..., min_length=1)
-    password: str = ""
-    key_path: str = ""
-    passphrase: str = ""
+    password: str = Field("", repr=False)
+    key_path: str = Field("", repr=False)
+    private_key: str = Field("", repr=False)
+    passphrase: str = Field("", repr=False)
     description: str = ""
 
 
 class ConnectionUpdateRequest(BaseModel):
-    """更新连接请求（字段均可选，密码留空保持不变）。"""
+    """更新连接请求，提交新私钥时替换另一来源的旧私钥。"""
 
     name: Optional[str] = Field(None, min_length=1, max_length=32)
     host: Optional[str] = None
     port: Optional[int] = Field(None, ge=1, le=65535)
     username: Optional[str] = None
-    password: Optional[str] = None
-    key_path: Optional[str] = None
-    passphrase: Optional[str] = None
+    password: Optional[str] = Field(None, repr=False)
+    key_path: Optional[str] = Field(None, repr=False)
+    private_key: Optional[str] = Field(None, repr=False)
+    passphrase: Optional[str] = Field(None, repr=False)
     description: Optional[str] = None
 
 

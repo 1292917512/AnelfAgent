@@ -189,6 +189,17 @@ DuerOS 控制台（dueros.baidu.com/dbp/mcp/console）重新授权并同步更�
   目录 + 活跃目录 + 最近操作流水；停止操作超 `os_context_ttl_seconds`（默认 600s）注入自动消失。
   **目录说明文档规则**：当前目录优先、最近活跃目录其次，按 `os_context_doc_names`（默认
   AGENTS.md,README.md，仅纯文件名防路径引导）注入，mtime 缓存自动失效，配额受限；可关
+- **SSH 认证**（`entities/ssh/`）在「连接管理」中选择密码、Agent 主机上的私钥路径或导入私钥。
+  粘贴和上传共用 `private_key` 字段，支持单份 OpenSSH 或 PEM 文本私钥（最多 64 KiB）。
+  浏览器保存时只提交文件内容。也可通过 `ssh_add` 提交 `private_key`，建议在面板导入以避免密钥进入对话。
+  `private_key` 与 `key_path` 互斥，配置密钥后不回退到登录密码。编辑时可保留、更换或移除密钥。
+  变更目标或凭据会断开该连接的所有路由，下次使用时重新认证。
+  导入的私钥与对应口令加密保存在运行 Agent 的系统用户目录 `~/.anelfagent/ssh/`。
+  `entities/ssh/connections.json` 仅以 `key_ref` 引用导入的私钥，首次加载时自动迁移旧的内嵌私钥。
+  Windows 使用当前用户的 DPAPI。macOS、Linux 等平台使用 Fernet，独立密钥文件
+  `~/.anelfagent/keys/ssh.key` 仅限当前用户访问（0600），不要随密文一起分发。
+  请另行保管原始私钥，换机、更换系统用户或丢失本机密钥后重新导入。移除和替换只清理受管密文，
+  不会改动路径指向的外部文件。登录密码与外部路径的口令沿用原有配置方式，建议使用 `${ENV_VAR}`。
 - **SSH 操作态势**（`entities/ssh/ops_state.py`，provider `ssh_ops`）：按 (会话, 连接) 追踪——只展示
   本会话近期操作过的主机（与全局花名册 provider `ssh_status` 分工）；远程目录说明文档操作成功后
   经旁路通道后台抓取，按连接目标、目录和读取配置复用，渲染零远程 I/O。

@@ -585,6 +585,11 @@ class ConfigPaths(metaclass=_ConfigPathsMeta):
     - app_config.json 的 ``data_root``：数据目录（优先级低于环境变量）
     """
 
+    @staticmethod
+    def user_state_dir() -> Path:
+        """当前系统用户的本机状态目录，独立于可迁移的配置与项目数据。"""
+        return Path.home() / ".anelfagent"
+
 
 # ----------------------------------------------------------------------
 # 上传目录的对外可服务 URL 规则（单点定义）

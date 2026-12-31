@@ -30,6 +30,7 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, cast
+from weakref import WeakValueDictionary
 
 import asyncssh
 
@@ -48,6 +49,7 @@ from entities._sdk import (
 from entities._terminal import Target
 from entities._working_dirs import WorkingDirectories
 
+from .key_store import KeyStorageError
 from .output import OutputWindow, drain_output
 from .store import SshConfigStore, get_ssh_store
 from .terminal import RemoteTerminal
@@ -266,7 +268,7 @@ class SshConnectionManager:
     def __init__(self, store: Optional[SshConfigStore] = None) -> None:
         self._store = store or get_ssh_store()
         self._connections: Dict[str, ManagedConnection] = {}
-        self._locks: Dict[str, asyncio.Lock] = {}
+        self._locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     # ------------------------------------------------------------------
     # 内部工具
@@ -321,18 +323,16 @@ class SshConnectionManager:
 
     async def connect(self, name: str, proxy_mode: ProxyMode | None = None) -> Dict[str, Any]:
         """建立连接（已连接则直接返回），返回状态快照。"""
-        profile = self._store.get(name)
-        if profile is None:
-            raise ValueError(f"连接不存在: {name}")
-
         requested = proxy_mode if proxy_mode is not None else str(ConfigManager.get("ssh_proxy_mode", "direct"))
         if requested not in {"direct", "system", "proxy"}:
             raise ValueError("SSH proxy_mode 须为 direct、system 或 proxy")
         mode: ProxyMode = "proxy" if requested == "proxy" else "system" if requested == "system" else "direct"
-        route = resolve_socket_route(str(profile["host"]), int(profile.get("port", 22)), mode)
-        managed = self._managed(name)
-        lock = self._get_lock(name)
-        async with lock:
+        async with self._get_lock(name):
+            profile = self._store.get(name)
+            if profile is None:
+                raise ValueError(f"连接不存在: {name}")
+            route = resolve_socket_route(str(profile["host"]), int(profile.get("port", 22)), mode)
+            managed = self._managed(name)
             if cached := managed.routes.get(route.proxies):
                 managed.last_error = ""
                 managed.conn, managed.proxy_mode = cached, mode
@@ -357,7 +357,7 @@ class SshConnectionManager:
                 # 不与网络失败混为一谈，调用方按 cause 精确决策
                 if isinstance(exc, asyncssh.PermissionDenied):
                     raise PermissionError(f"SSH 认证失败: {exc}") from exc
-                if isinstance(exc, (FileNotFoundError, ValueError)):
+                if isinstance(exc, (FileNotFoundError, KeyStorageError, ValueError)):
                     raise
                 detail = str(exc).strip() or type(exc).__name__
                 raise ConnectionError(f"连接 {name} 失败: {detail}") from exc
@@ -375,8 +375,8 @@ class SshConnectionManager:
 
     async def _create_connection(self, profile: Dict[str, Any], route: NetworkRoute) -> asyncssh.SSHClientConnection:
         """按显式路由建立 SSH 连接，直连先探测 TCP，代理先建立隧道。"""
-        password = str(expand_env_refs(profile.get("password", "")))
-        passphrase = str(expand_env_refs(profile.get("passphrase", ""))) or None
+        key_ref = str(profile.get("key_ref") or "")
+        passphrase = str(profile.get("passphrase") or "")
         key_path = str(profile.get("key_path", "")).strip()
         key_path = os.path.expanduser(key_path) if key_path else ""
         if key_path and not os.path.exists(key_path):
@@ -400,11 +400,13 @@ class SshConnectionManager:
         # 开启校验时不传该参数，走 asyncssh 默认行为（读取 ~/.ssh/known_hosts）
         if not get_config_bool("ssh_verify_host_key", False):
             kwargs["known_hosts"] = None
-        if key_path:
+        if key_ref:
+            kwargs["client_keys"] = [await self._store.load_private_key(key_ref)]
+        elif key_path:
             kwargs["client_keys"] = [key_path]
-            if passphrase:
-                kwargs["passphrase"] = passphrase
-        elif password:
+            if phrase := expand_env_refs(passphrase):
+                kwargs["passphrase"] = phrase
+        elif password := expand_env_refs(profile.get("password", "")):
             kwargs["password"] = password
 
         connect_timeout = get_config_int("ssh_connect_timeout", 15)
@@ -751,16 +753,37 @@ class SshConnectionManager:
     # 配置变更（委托 store，清理关联连接状态）
     # ------------------------------------------------------------------
 
+    async def save_profile(
+        self, fields: dict[str, Any], *, update_name: str = "", create_only: bool = False,
+    ) -> dict[str, Any]:
+        """与建连互斥地保存配置，变更目标或凭据后使各路由的旧会话失效。"""
+        name = update_name or str(fields["name"]).strip()
+        async with self._get_lock(name):
+            existing = self._store.get(name)
+            if update_name and existing is None:
+                raise KeyError(name)
+            profile = await self._store.save(fields, rename_from=update_name, create_only=create_only)
+            if name != profile["name"]:
+                await self.forget(name)
+            elif existing and any(
+                existing.get(key, "") != profile.get(key, "")
+                for key in ("host", "port", "username", "password", "key_path", "key_ref", "passphrase")
+            ):
+                await self.disconnect(name)
+            return profile
+
     async def forget(self, name: str) -> None:
         """断开连接并移出连接池（不改动 store 配置，供重命名等场景）。"""
         await self.disconnect(name)
         self._connections.pop(name, None)
-        self._locks.pop(name, None)
 
     async def remove_profile(self, name: str) -> bool:
         """删除连接配置并关闭对应连接。"""
-        await self.forget(name)
-        return await self._store.delete(name)
+        async with self._get_lock(name):
+            if not await self._store.delete(name):
+                return False
+            await self.forget(name)
+            return True
 
 
 _manager_instance: Optional[SshConnectionManager] = None

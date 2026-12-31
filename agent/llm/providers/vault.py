@@ -14,32 +14,21 @@ from uuid import uuid4
 from filelock import AsyncFileLock
 
 from agent.llm.changes import models_changed
+from core.local_secrets import dpapi
+from core.path import ConfigPaths
 
 from . import ProviderError
 
-if sys.platform == "win32":
-    import ctypes
 
-    class _Blob(ctypes.Structure):
-        _fields_ = [("size", ctypes.c_uint32), ("data", ctypes.c_void_p)]
-
-    def _dpapi(payload: bytes, *, decrypt: bool) -> bytes:
-        """Windows 当前用户 DPAPI。禁用系统弹窗，不做明文降级。"""
-        api = ctypes.windll.crypt32
-        raw = ctypes.create_string_buffer(payload)
-        src = _Blob(len(payload), ctypes.cast(raw, ctypes.c_void_p))
-        out = _Blob()
-        call = api.CryptUnprotectData if decrypt else api.CryptProtectData
-        if not call(ctypes.byref(src), None, None, None, None, 1, ctypes.byref(out)):
-            raise ProviderError("无法使用本机凭据，请检查 Windows 用户身份")
-        try:
-            return ctypes.string_at(out.data, out.size)
-        finally:
-            ctypes.windll.kernel32.LocalFree(ctypes.c_void_p(out.data))
+def _dpapi(payload: bytes, *, decrypt: bool) -> bytes:
+    try:
+        return dpapi(payload, decrypt=decrypt)
+    except OSError as exc:
+        raise ProviderError("无法使用本机凭据，请检查 Windows 用户身份") from exc
 
 
 def vault_root() -> Path:
-    return Path.home() / ".anelfagent" / "connections"
+    return ConfigPaths.user_state_dir() / "connections"
 
 
 async def host_id() -> str:

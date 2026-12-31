@@ -44,11 +44,12 @@ class TestSanitizer:
         assert "mysecretkey12345" not in result
         assert "api_key" in result
 
-    def test_private_key_block_masked(self) -> None:
+    @pytest.mark.parametrize("kind", ["RSA", "DSA", "OPENSSH", "ENCRYPTED"])
+    def test_private_key_block_masked(self, kind: str) -> None:
         text = (
-            "-----BEGIN RSA PRIVATE KEY-----\n"
+            f"-----BEGIN {kind} PRIVATE KEY-----\n"
             "MIIEpAIBAAKCAQEA7\n"
-            "-----END RSA PRIVATE KEY-----"
+            f"-----END {kind} PRIVATE KEY-----"
         )
         result = sanitize_text(text)
         assert "MIIEpAIBAAKCAQEA7" not in result

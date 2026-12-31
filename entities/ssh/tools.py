@@ -9,8 +9,9 @@ Model Experience:
 - 模型看到：目标不可达时建连前的 TCP 探测秒级失败并精确归因（域名解析
   失败/端口未开放/主机不可达/认证失败/握手超时）；命令执行中断开时立即
   收到结构化错误（cause=network + connection/elapsed_ms 上下文）。SFTP 分辨远端路径、权限与连接错误。
-- token 影响：错误路径即时返回省去空等；错误 JSON 仅增少量上下文字段
-- 缓存影响：仅 tool_chain 动态区（工具结果），不触碰前缀缓存层
+  ssh_add 支持 private_key 参数，Web 面板导入的私钥不进入模型上下文，工具回执不含私钥正文或口令。
+- token 影响：激活时新增参数说明约数十 token，直接传入私钥时工具调用另计正文长度。
+- 缓存影响：沿用按需激活的工具声明和动态工具结果，静态前缀不变。
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ from entities._sdk import (
 )
 from entities._terminal import Action, Target, command_permission, terminal_tool
 
+from .key_store import KeyStorageError
 from .manager import SshCommandInterrupted, get_ssh_manager
 from .ops_state import track_ssh_op
 from .store import get_ssh_store
@@ -43,6 +45,8 @@ _SLEEP_BRIEF = "SSH 远程管理（连接管理 / 命令执行 / 文件传输）
 
 def _conn_error(exc: Exception, action: str) -> str:
     """区分建连认证失败、远端 SFTP 响应和本地文件异常。"""
+    if isinstance(exc, KeyStorageError):
+        return tool_error(str(exc), cause=ErrorCause.STATE, retryable=False)
     if isinstance(exc, PermissionError) and isinstance(exc.__cause__, asyncssh.PermissionDenied):
         return tool_error(
             str(exc), cause=ErrorCause.PERMISSION, retryable=False,
@@ -134,12 +138,13 @@ def ssh_list() -> str:
     """
     if error := _gate():
         return error
-    manager = get_ssh_manager()
-    default_name = get_ssh_store().get_default_name()
-    return json.dumps({
-        "default": default_name,
-        "connections": manager.list_statuses(),
-    }, ensure_ascii=False)
+    try:
+        return json.dumps({
+            "default": get_ssh_store().get_default_name(),
+            "connections": get_ssh_manager().list_statuses(),
+        }, ensure_ascii=False)
+    except KeyStorageError as exc:
+        return _conn_error(exc, action="SSH 列出连接")
 
 
 @tool(name="ssh_exec", group="ssh", timeout=300,
@@ -189,6 +194,8 @@ async def ssh_exec(command: str, name: str = "", timeout: int = 0, work_dir: str
     try:
         expected = expected_codes(expected_exit_codes)
         target = name.strip() or get_ssh_manager().resolve_name(name)
+    except KeyStorageError as exc:
+        return _conn_error(exc, action="SSH 获取默认连接")
     except ValueError as exc:
         return argument_error(str(exc))
 
@@ -314,6 +321,8 @@ async def ssh_disconnect(name: str = "") -> str:
         target = manager.resolve_name(name)
         await manager.disconnect(target)
         return json.dumps({"ok": True, "disconnected": target}, ensure_ascii=False)
+    except KeyStorageError as exc:
+        return _conn_error(exc, action="SSH 断开连接")
     except ValueError as e:
         return tool_error(str(e), cause=ErrorCause.PARAM)
 
@@ -332,6 +341,8 @@ async def ssh_set_default(name: str) -> str:
     try:
         await get_ssh_store().set_default(name)
         return json.dumps({"ok": True, "default": name}, ensure_ascii=False)
+    except KeyStorageError as exc:
+        return _conn_error(exc, action="SSH 设置默认连接")
     except ValueError as e:
         return tool_error(str(e), cause=ErrorCause.NOT_FOUND)
 
@@ -348,6 +359,7 @@ async def ssh_add(
     key_path: str = "",
     passphrase: str = "",
     description: str = "",
+    private_key: str = "",
 ) -> str:
     """添加 SSH 连接配置（密码与私钥至少提供一项）。
 
@@ -357,30 +369,33 @@ async def ssh_add(
         username: 登录用户名
         password: 登录密码（支持 ${ENV_VAR} 环境变量引用，避免明文存储）
         port: 端口号，默认 22
-        key_path: 私钥文件路径（与密码二选一，优先使用私钥）
-        passphrase: 私钥口令（可选）
+        key_path: Agent 所在机器的私钥文件路径，与 private_key 互斥，优先于密码
+        passphrase: 私钥口令（可选，支持 ${ENV_VAR} 引用）
         description: 连接用途描述（可选）
+        private_key: OpenSSH 或 PEM 私钥全文，优先于密码。建议用户在 Web 面板粘贴或上传，避免在对话中传递私钥
     """
     if error := _gate():
         return error
     scope = get_current_scope()
     try:
-        entry = await get_ssh_store().save({
+        entry = await get_ssh_manager().save_profile({
             "name": name, "host": host, "port": port, "username": username,
-            "password": password, "key_path": key_path,
+            "password": password, "key_path": key_path, "private_key": private_key,
             "passphrase": passphrase, "description": description,
         })
         from core.log import log
         log(f"SSH 连接已添加: {name} ({username}@{host}:{port}) scope={scope}", tag="SSH")
         return json.dumps({
             "ok": True,
-            "connection": {k: v for k, v in entry.items() if k not in ("password", "passphrase")},
+            "connection": {k: entry[k] for k in (
+                "name", "host", "port", "username", "key_path", "description", "created_at", "updated_at",
+            )},
             "hint": "配置已保存，使用 ssh_connect 建立连接",
         }, ensure_ascii=False)
     except ValueError as e:
         return tool_error(str(e), cause=ErrorCause.PARAM)
     except Exception as e:
-        return error_from_exception(e, action="SSH 添加连接")
+        return _conn_error(e, action="SSH 添加连接")
 
 
 @tool(name="ssh_remove", group="ssh",
@@ -400,4 +415,4 @@ async def ssh_remove(name: str) -> str:
             return tool_error(f"连接不存在: {name}", cause=ErrorCause.NOT_FOUND)
         return json.dumps({"ok": True, "removed": name}, ensure_ascii=False)
     except Exception as e:
-        return error_from_exception(e, action="SSH 删除连接")
+        return _conn_error(e, action="SSH 删除连接")

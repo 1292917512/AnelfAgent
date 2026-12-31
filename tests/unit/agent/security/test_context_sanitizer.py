@@ -17,8 +17,9 @@ from core.sanitizer import (
 
 @pytest.mark.parametrize("value", ['abc def,gh', 'p"a\\ss', '123456'])
 def test_quoted_json_credentials_are_masked_without_breaking_json(value: str) -> None:
-    result = sanitize_text(json.dumps({"password": value, "message": "safe", "secret": ""}))
-    assert json.loads(result) == {"password": "****", "message": "safe", "secret": ""}
+    credentials = {"password": value, "private_key": value, "passphrase": value}
+    result = sanitize_text(json.dumps({**credentials, "message": "safe", "secret": ""}))
+    assert json.loads(result) == {**dict.fromkeys(credentials, "****"), "message": "safe", "secret": ""}
 
 
 def test_quoted_assignment_and_schema_are_distinguished() -> None:

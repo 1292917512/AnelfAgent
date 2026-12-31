@@ -10,13 +10,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable, Coroutine
 from typing import Any, Dict, List
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
 from sse_starlette.sse import EventSourceResponse
 
 from core.log import log
 
+from .key_store import KeyStorageError
 from .manager import SshCommandInterrupted, get_ssh_manager, subscribe_status, unsubscribe_status
 from .schemas import (
     ConnectionCreateRequest,
@@ -28,6 +32,24 @@ from .schemas import (
     SetDefaultRequest,
 )
 from .store import get_ssh_store
+
+
+class _SshRoute(APIRoute):
+    """校验失败时仅返回错误位置与原因，避免缺字段时将整个凭据请求原样回显。"""
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        handler = super().get_route_handler()
+
+        async def handle(request: Request) -> Response:
+            try:
+                return await handler(request)
+            except KeyStorageError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            except RequestValidationError as exc:
+                detail = [{key: error[key] for key in ("type", "loc", "msg")} for error in exc.errors()]
+                raise HTTPException(status_code=422, detail=detail) from None
+
+        return handle
 
 
 def _build_out(profile: Dict[str, Any], snapshot: Dict[str, Any]) -> ConnectionOut:
@@ -45,12 +67,12 @@ def _build_out(profile: Dict[str, Any], snapshot: Dict[str, Any]) -> ConnectionO
         last_used_at=int(snapshot.get("last_used_at", 0)),
         is_default=bool(snapshot.get("is_default", False)),
         has_password=bool(str(profile.get("password", "")).strip()),
-        has_key=bool(str(profile.get("key_path", "")).strip()),
+        has_key=bool(profile.get("key_path") or profile.get("key_ref")),
     )
 
 
 def build_router() -> APIRouter:
-    router = APIRouter()
+    router = APIRouter(route_class=_SshRoute)
 
     # ── 连接配置 CRUD ────────────────────────────────────────────────
 
@@ -69,45 +91,27 @@ def build_router() -> APIRouter:
     @router.post("/connections", response_model=ConnectionOut)
     async def create_connection(req: ConnectionCreateRequest) -> ConnectionOut:
         """新增连接配置。"""
-        store = get_ssh_store()
-        if store.get(req.name):
-            raise HTTPException(status_code=409, detail=f"连接名已存在: {req.name}")
+        manager = get_ssh_manager()
         try:
-            profile = await store.save(req.model_dump())
+            profile = await manager.save_profile(req.model_dump(), create_only=True)
+        except FileExistsError as e:
+            raise HTTPException(status_code=409, detail=str(e)) from e
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
-        snapshot = get_ssh_manager().get_snapshot(req.name) or {}
+        snapshot = manager.get_snapshot(profile["name"]) or {}
         return _build_out(profile, snapshot)
 
     @router.put("/connections/{name}", response_model=ConnectionOut)
     async def update_connection(name: str, req: ConnectionUpdateRequest) -> ConnectionOut:
-        """更新连接配置（密码留空保持不变，可重命名）。"""
-        store = get_ssh_store()
-        existing = store.get(name)
-        if existing is None:
-            raise HTTPException(status_code=404, detail=f"连接不存在: {name}")
-
-        merged = dict(existing)
-        updates = req.model_dump(exclude_none=True)
-        # 密码/口令字段：显式传空串视为清空，未传（None）保持不变
-        for key in ("password", "passphrase", "key_path"):
-            value = getattr(req, key)
-            if value is not None:
-                merged[key] = value
-        for key in ("host", "port", "username", "description", "name"):
-            if key in updates:
-                merged[key] = updates[key]
-
-        rename_from = name if str(merged.get("name", name)) != name else ""
+        """更新连接配置（未传或 null 的字段保持不变，可重命名）。"""
+        manager = get_ssh_manager()
         try:
-            profile = await store.save(merged, rename_from=rename_from)
+            profile = await manager.save_profile(req.model_dump(exclude_none=True), update_name=name)
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=f"连接不存在: {name}") from e
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
-
-        # 重命名后清理旧名连接池（store 已由 save 处理重命名）
-        if rename_from:
-            await get_ssh_manager().forget(rename_from)
-        snapshot = get_ssh_manager().get_snapshot(str(profile["name"])) or {}
+        snapshot = manager.get_snapshot(profile["name"]) or {}
         return _build_out(profile, snapshot)
 
     @router.delete("/connections/{name}")
@@ -126,6 +130,8 @@ def build_router() -> APIRouter:
         manager = get_ssh_manager()
         try:
             await manager.connect(name)
+        except KeyStorageError:
+            raise
         except ValueError as e:
             raise HTTPException(status_code=404, detail=str(e)) from e
         except OSError as e:
@@ -169,6 +175,8 @@ def build_router() -> APIRouter:
             return ExecResult(connection=exc.connection, elapsed_ms=exc.elapsed_ms, error=str(exc),
                               stdout=exc.stdout, stderr=exc.stderr, truncated=exc.truncated,
                               hint="命令可能已提交，请先核实远端状态再决定是否重试。")
+        except KeyStorageError:
+            raise
         except ValueError as e:
             raise HTTPException(status_code=404, detail=str(e)) from e
         except Exception as e:

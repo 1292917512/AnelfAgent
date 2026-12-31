@@ -5,16 +5,24 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import os
+from pathlib import Path
 
+import asyncssh
 import pytest
 
+from core import local_secrets
+from entities.ssh import tools
+from entities.ssh.key_store import KeyStorageError
+from entities.ssh.manager import SshConnectionManager
 from entities.ssh.store import SshConfigStore
 
 
 @pytest.fixture
-def store(tmp_path):
-    return SshConfigStore(str(tmp_path / "connections.json"))
+def store(tmp_path: Path) -> SshConfigStore:
+    return SshConfigStore(str(tmp_path / "connections.json"), user_dir=tmp_path / "local-user")
 
 
 @pytest.fixture
@@ -63,6 +71,9 @@ class TestValidation:
             {"port": 0},                        # 端口过小
             {"port": 70000},                    # 端口过大
             {"password": "", "key_path": ""},   # 无任何凭据
+            {"private_key": "ssh-ed25519 public-key"},
+            {"private_key": "x" * (64 * 1024 + 1)},
+            {"key_path": "id_rsa", "private_key": "conflict"},
         ],
     )
     async def test_invalid_profile_raises(self, store: SshConfigStore, profile: dict, override: dict) -> None:
@@ -72,6 +83,23 @@ class TestValidation:
     async def test_key_only_auth_is_valid(self, store: SshConfigStore, profile: dict) -> None:
         entry = await store.save({**profile, "password": "", "key_path": "~/.ssh/id_rsa"})
         assert entry["key_path"] == "~/.ssh/id_rsa"
+
+    async def test_ssh_add_imports_without_echoing_credentials(
+        self, store: SshConfigStore, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        manager = SshConnectionManager(store)
+        monkeypatch.setattr(tools, "get_ssh_manager", lambda: manager)
+        monkeypatch.setattr(tools, "get_ssh_store", lambda: store)
+        key = asyncssh.generate_private_key("ssh-ed25519").export_private_key().decode()
+        result = await tools.ssh_add("web", "host", "user", private_key=key, password="test password")
+        saved = store.get("web")
+        assert json.loads(result)["ok"] and saved and saved["key_ref"] and "private_key" not in saved
+        for output in (result, tools.ssh_list()):
+            assert key.splitlines()[1] not in output and "test password" not in output
+            assert saved["key_ref"] not in output
+        failed = await tools.ssh_add("web", "host", "user", private_key="invalid key material")
+        assert json.loads(failed)["cause"] == "param" and "invalid key material" not in failed
+        assert store.get("web") == saved
 
 
 class TestDefault:
@@ -88,6 +116,21 @@ class TestDefault:
 
 
 class TestRename:
+    async def test_concurrent_create_does_not_overwrite_renamed_key(
+        self, store: SshConfigStore, profile: dict,
+    ) -> None:
+        await store.save(profile)
+        manager = SshConnectionManager(store)
+        key = asyncssh.generate_private_key("ssh-ed25519")
+        rename = asyncio.create_task(manager.save_profile(
+            {"name": "db", "private_key": key.export_private_key().decode()}, update_name="web",
+        ))
+        with pytest.raises(FileExistsError):
+            await asyncio.gather(rename, manager.save_profile({**profile, "name": "db"}, create_only=True))
+        renamed = await rename
+        assert store.get("db") == renamed and store.get("web") is None
+        assert (await store.load_private_key(renamed["key_ref"])).public_data == key.public_data
+
     async def test_rename(self, store: SshConfigStore, profile: dict) -> None:
         await store.save(profile)
         await store.save({**profile, "name": "web2"}, rename_from="web")
@@ -123,6 +166,98 @@ class TestDelete:
 
 
 class TestPersistence:
+    @pytest.mark.parametrize("portable", [False, True] if os.name == "nt" else [True])
+    async def test_import_survives_reload_and_rename_without_plaintext(
+        self, tmp_path: Path, profile: dict, monkeypatch: pytest.MonkeyPatch, portable: bool,
+    ) -> None:
+        if portable:
+            monkeypatch.setattr(local_secrets, "_USE_DPAPI", False)
+        root = tmp_path / "user"
+        config = tmp_path / "project" / "connections.json"
+        key = asyncssh.generate_private_key("ssh-ed25519")
+        text = key.export_private_key().decode()
+        phrase = "local key phrase"
+        store = SshConfigStore(str(config), user_dir=root)
+        entry = await store.save({**profile, "password": "", "private_key": text, "passphrase": phrase})
+        ref = entry["key_ref"]
+        blob = root / "ssh" / f"{ref}.bin"
+        assert list(config.parent.iterdir()) == [config]
+        assert "private_key" not in entry and "passphrase" not in entry
+        for data in (config.read_bytes(), blob.read_bytes()):
+            assert text.splitlines()[1].encode() not in data and phrase.encode() not in data
+        assert (root / "keys" / "ssh.key").is_file() == portable
+        if os.name == "posix":
+            assert blob.stat().st_mode & 0o777 == 0o600
+            assert (root / "keys" / "ssh.key").stat().st_mode & 0o777 == 0o600
+        restarted = SshConfigStore(str(config), user_dir=root)
+        renamed = await restarted.save({"name": "other"}, rename_from="web")
+        assert renamed["key_ref"] == ref and restarted.get_default_name() == "other"
+        assert (await restarted.load_private_key(ref)).public_data == key.public_data
+        if portable:
+            local_key = root / "keys" / "ssh.key"
+            local_key.unlink()
+            with pytest.raises(KeyStorageError):
+                await restarted.load_private_key(ref)
+            assert not local_key.exists()
+        assert await restarted.delete("other") and not blob.exists()
+
+    async def test_migration_and_replacement_roll_back_on_config_failure(
+        self, tmp_path: Path, profile: dict, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        config = tmp_path / "connections.json"
+        root = tmp_path / "local-user"
+        key = asyncssh.generate_private_key("ssh-ed25519")
+        old = {**profile, "private_key": key.export_private_key().decode(), "passphrase": "test phrase"}
+        original = json.dumps({"connections": [old], "default": "web"})
+        config.write_text(original, encoding="utf-8")
+        store = SshConfigStore(str(config), user_dir=root)
+
+        def fail(*args: object) -> None:
+            raise OSError("write failed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "_write", fail)
+            with pytest.raises(KeyStorageError, match="迁移失败"):
+                store.list_profiles()
+        assert config.read_text(encoding="utf-8") == original
+        assert not list((root / "ssh").glob("*.bin"))
+        migrated = store.get("web")
+        assert migrated and "private_key" not in migrated and "passphrase" not in migrated
+        saved = config.read_bytes()
+        assert b"PRIVATE KEY" not in saved and b"test phrase" not in saved
+        blob = root / "ssh" / (migrated["key_ref"] + ".bin")
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "_write", fail)
+            with pytest.raises(KeyStorageError, match="保存失败"):
+                await store.save({"passphrase": "changed"}, rename_from="web")
+            with pytest.raises(KeyStorageError):
+                await store.delete("web")
+        assert config.read_bytes() == saved and store.get("web") == migrated
+        assert list(blob.parent.glob("*.bin")) == [blob]
+        assert (await store.load_private_key(migrated["key_ref"])).public_data == key.public_data
+
+    async def test_unreadable_key_does_not_fall_back_to_password(
+        self, store: SshConfigStore, tmp_path: Path, profile: dict, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        key = asyncssh.generate_private_key("ssh-ed25519").export_private_key().decode()
+        entry = await store.save({**profile, "private_key": key})
+        blob = tmp_path / "local-user" / "ssh" / (entry["key_ref"] + ".bin")
+        blob.write_bytes(b"invalid")
+        manager = SshConnectionManager(store)
+
+        async def unexpected_probe(host: str, port: int) -> None:
+            pytest.fail("unreadable local credentials must fail before opening a socket")
+
+        monkeypatch.setattr("entities.ssh.manager._probe_tcp", unexpected_probe)
+        with pytest.raises(KeyStorageError):
+            await manager.connect("web", "direct")
+        assert manager.list_statuses()[0]["status"] == "error"
+        monkeypatch.setattr(tools, "get_ssh_manager", lambda: manager)
+        result = json.loads(await tools.ssh_connect("web", "direct"))
+        assert result["cause"] == "state" and not result["retryable"]
+        updated = await manager.save_profile({"private_key": key}, update_name="web")
+        assert updated["key_ref"] != entry["key_ref"] and not blob.exists()
+
     async def test_env_ref_preserved_raw(self, tmp_path) -> None:
         """密码中的 ${ENV_VAR} 引用须原样持久化，不展开。"""
         path = str(tmp_path / "connections.json")

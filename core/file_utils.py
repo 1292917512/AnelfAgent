@@ -41,11 +41,12 @@ def atomic_write_bytes(target: Path, content: bytes) -> None:
 
 
 @contextmanager
-def atomic_binary_writer(target: Path) -> Iterator[BinaryIO]:
-    """锁定目标，在调用方完成写入后原子发布同目录临时文件。"""
+def atomic_binary_writer(target: Path, *, mode: int | None = None) -> Iterator[BinaryIO]:
+    """原子发布同目录临时文件，未指定权限时保留目标原有权限。"""
     with file_write_lock(target):
         target.parent.mkdir(parents=True, exist_ok=True)
-        mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else None
+        if mode is None and target.exists():
+            mode = stat.S_IMODE(target.stat().st_mode)
         fd, tmp_path = tempfile.mkstemp(dir=str(target.parent), suffix=".tmp", prefix=".atomic_")
         try:
             with os.fdopen(fd, "wb") as file:

@@ -30,6 +30,7 @@ export interface SshConnectionCreateRequest {
   username: string;
   password?: string;
   key_path?: string;
+  private_key?: string;
   passphrase?: string;
   description?: string;
 }
@@ -41,6 +42,7 @@ export interface SshConnectionUpdateRequest {
   username?: string;
   password?: string | null;
   key_path?: string | null;
+  private_key?: string | null;
   passphrase?: string | null;
   description?: string;
 }

@@ -1,6 +1,12 @@
 import { test, expect } from "../../../../web/frontend/e2e/fixtures";
 
-test("SSH route override keeps the saved default and exposes configuration links", async ({ page }, testInfo) => {
+const connection = {
+  name: "test-host", host: "192.168.1.10", port: 22, username: "test", description: "Local test",
+  status: "disconnected", proxy_mode: "direct", last_error: "", connected_at: 0, last_used_at: 0,
+  is_default: true, has_password: true, has_key: false,
+};
+
+test.beforeEach(async ({ page }) => {
   await page.route("**/api/entities/ssh", (route) => route.fulfill({ json: {
     name: "ssh", group: "ssh", type: "tool", source: "entities", enabled: true,
     description: "SSH", config_group: "entity/ssh", tools: [], apis: [], providers: [],
@@ -8,11 +14,78 @@ test("SSH route override keeps the saved default and exposes configuration links
   } }));
   await page.route("**/api/entities/ssh/config", (route) => route.fulfill({ json: { config_group: "entity/ssh", items: [] } }));
   await page.route("**/api/entity/ssh/stream", (route) => route.fulfill({ contentType: "text/event-stream", body: ": connected\n\n" }));
-  await page.route("**/api/entity/ssh/connections", (route) => route.fulfill({ json: { default: "test-host", connections: [{
-    name: "test-host", host: "192.168.1.10", port: 22, username: "test", description: "Local test",
-    status: "disconnected", proxy_mode: "direct", last_error: "", connected_at: 0, last_used_at: 0,
-    is_default: true, has_password: true, has_key: false,
-  }] } }));
+});
+
+test("SSH private key entry submits only the selected source and preserves saved credentials", async ({ page }, testInfo) => {
+  const calls: Record<string, unknown>[] = [];
+  const saved = { ...connection, has_password: false, has_key: true };
+  await page.route(/\/api\/entity\/ssh\/connections(\/test-host)?$/, async (route) => {
+    if (route.request().method() === "GET") {
+      await route.fulfill({ json: { default: saved.name, connections: calls.length ? [saved] : [] } });
+      return;
+    }
+    calls.push(route.request().postDataJSON());
+    await route.fulfill({ json: saved });
+  });
+  await page.goto("/webui/entities/ssh");
+  await page.getByRole("button", { name: "Add", exact: true }).click();
+  await page.getByLabel("Name", { exact: true }).fill(saved.name);
+  await page.getByLabel("Host", { exact: true }).fill(saved.host);
+  await page.getByLabel("Username", { exact: true }).fill(saved.username);
+  const save = page.getByRole("button", { name: "Save", exact: true });
+  const edit = page.getByRole("button", { name: "Edit", exact: true });
+  const paste = "-----BEGIN OPENSSH PRIVATE KEY-----\nmock-paste\n-----END OPENSSH PRIVATE KEY-----";
+  await page.getByText("Paste private key", { exact: true }).click();
+  await expect(save).toBeDisabled();
+  await page.getByLabel("Private key content").fill(paste);
+  await page.getByLabel("Key passphrase").fill("test phrase");
+  await page.screenshot({ path: testInfo.outputPath("ssh-paste.png"), fullPage: true });
+  await save.click();
+  await edit.click();
+  expect(calls[0]).toMatchObject({ private_key: paste, passphrase: "test phrase" });
+  expect(calls[0]).not.toHaveProperty("key_path");
+  await expect(page.getByRole("radio", { name: "Keep saved key" })).toBeChecked();
+  await expect(page.getByLabel("Key passphrase")).toHaveValue("");
+  await page.getByLabel("Description").fill("Revised");
+  await save.click();
+  await edit.click();
+  expect(calls[1]).toEqual({ name: saved.name, host: saved.host, username: saved.username, port: 22, description: "Revised" });
+
+  await page.getByText("Upload private key", { exact: true }).click();
+  const file = page.getByLabel("Local private key file");
+  await file.setInputFiles({ name: "id.pub", mimeType: "text/plain", buffer: Buffer.from("ssh-ed25519 public") });
+  await save.click();
+  await expect(page.getByText(/Select or paste a complete OpenSSH/)).toBeVisible();
+  await file.setInputFiles({ name: "oversize.pem", mimeType: "text/plain", buffer: Buffer.alloc(65537) });
+  await save.click();
+  await expect(page.getByText(/64 KiB or smaller/)).toBeVisible();
+  const uploaded = paste.replace("mock-paste", "mock-file");
+  await file.setInputFiles({ name: "id_ed25519", mimeType: "application/octet-stream", buffer: Buffer.from(uploaded) });
+  expect(calls).toHaveLength(2);
+  await expect(page.getByText("id_ed25519", { exact: true })).toBeVisible();
+  await expect(page.getByText(/mock-file/)).toHaveCount(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await page.screenshot({ path: testInfo.outputPath("ssh-upload.png"), fullPage: true });
+  await save.click();
+  await edit.click();
+  expect(calls[2]).toMatchObject({ private_key: uploaded, passphrase: "" });
+  expect(calls[2]).not.toHaveProperty("key_path");
+  await page.getByText("Private key path", { exact: true }).click();
+  await page.getByLabel("Private key path on the Agent host").fill("~/.ssh/id_rsa");
+  await save.click();
+  await edit.click();
+  expect(calls[3]).toMatchObject({ key_path: "~/.ssh/id_rsa" });
+  expect(calls[3]).not.toHaveProperty("private_key");
+  await page.getByText("Remove key and use password", { exact: true }).click();
+  await expect(save).toBeDisabled();
+  await page.getByLabel("Password", { exact: true }).fill("test password");
+  await save.click();
+  await expect(edit).toBeVisible();
+  expect(calls[4]).toMatchObject({ password: "test password", key_path: "", private_key: "", passphrase: "" });
+});
+
+test("SSH route override keeps the saved default and exposes configuration links", async ({ page }, testInfo) => {
+  await page.route("**/api/entity/ssh/connections", (route) => route.fulfill({ json: { default: "test-host", connections: [connection] } }));
   const calls: Record<string, unknown>[] = [];
   await page.route("**/api/entity/ssh/connections/test-host/exec", async (route) => {
     calls.push(route.request().postDataJSON());

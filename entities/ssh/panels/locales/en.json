@@ -28,18 +28,33 @@
     "password": "Password",
     "passwordPlaceholder": "Login password (supports ${ENV_VAR})",
     "passwordKeepHint": "Leave empty to keep unchanged",
-    "keyPath": "Private key path",
+    "keySource": "Private key",
+    "keyPath": "Private key path on the Agent host",
+    "keyText": "Private key content",
+    "keyTextPlaceholder": "Paste the entire private key, including the BEGIN and END lines",
+    "keyFile": "Local private key file",
     "passphrase": "Key passphrase",
-    "passphrasePlaceholder": "Optional",
+    "passphrasePlaceholder": "Required for encrypted keys. Supports ${ENV_VAR}.",
     "description": "Description",
     "descriptionPlaceholder": "Purpose, e.g. Production web server"
+  },
+  "keyMode": {
+    "keep": "Keep saved key",
+    "none": "Password only",
+    "remove": "Remove key and use password",
+    "path": "Private key path",
+    "paste": "Paste private key",
+    "upload": "Upload private key"
   },
   "form": {
     "createTitle": "New Connection",
     "editTitle": "Edit Connection",
-    "authHint": "Provide at least one of password or private key; the key is preferred when both are set. Passwords support ${ENV_VAR} references to avoid plaintext storage."
+    "authHint": "Provide a password or private key. If both are set, only the key is used. Passwords and passphrases support ${ENV_VAR} references.",
+    "importHint": "Use an OpenSSH or PEM text key up to 64 KiB. The Agent encrypts the key and passphrase in its local user directory. Connection settings store only a reference. Reimport the key after changing hosts or system users.",
+    "reconnectHint": "Changing the host, port, username or credentials disconnects the current session."
   },
   "actions": {
+    "chooseFile": "Choose private key file",
     "add": "Add",
     "refresh": "Refresh",
     "connect": "Connect",
@@ -71,6 +86,8 @@
     "noOutput": "Command produced no output"
   },
   "messages": {
+    "keyTooLarge": "The private key must be 64 KiB or smaller.",
+    "invalidKey": "Select or paste a complete OpenSSH or PEM private key, including the header and footer.",
     "connectSuccess": "Connected",
     "connectFailed": "Connection failed",
     "disconnectSuccess": "Disconnected",

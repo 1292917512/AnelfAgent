@@ -28,18 +28,33 @@
     "password": "密码",
     "passwordPlaceholder": "登录密码（支持 ${ENV_VAR}）",
     "passwordKeepHint": "留空保持不变",
-    "keyPath": "私钥路径",
+    "keySource": "私钥",
+    "keyPath": "Agent 所在机器的私钥路径",
+    "keyText": "私钥内容",
+    "keyTextPlaceholder": "粘贴完整私钥，包含 BEGIN 和 END 两行",
+    "keyFile": "本机私钥文件",
     "passphrase": "私钥口令",
-    "passphrasePlaceholder": "可选",
+    "passphrasePlaceholder": "加密私钥需填写，支持 ${ENV_VAR}",
     "description": "描述",
     "descriptionPlaceholder": "用途说明，如：生产 Web 服务器"
+  },
+  "keyMode": {
+    "keep": "保留已保存的私钥",
+    "none": "仅用密码",
+    "remove": "移除私钥并使用密码",
+    "path": "私钥路径",
+    "paste": "粘贴私钥",
+    "upload": "上传私钥文件"
   },
   "form": {
     "createTitle": "新增连接",
     "editTitle": "编辑连接",
-    "authHint": "密码与私钥至少提供一项；同时提供时优先使用私钥。密码支持 ${ENV_VAR} 引用以避开明文存储。"
+    "authHint": "密码和私钥至少填一项。同时填写时仅使用私钥。密码和私钥口令可用 ${ENV_VAR} 引用环境变量。",
+    "importHint": "支持 OpenSSH 或 PEM 文本私钥，最大 64 KiB。私钥和口令加密保存在运行 Agent 的本机用户目录，连接配置只保留引用。换机或更换系统用户后需重新导入。",
+    "reconnectHint": "更改主机、端口、用户名或凭据会断开当前连接。"
   },
   "actions": {
+    "chooseFile": "选择私钥文件",
     "add": "添加",
     "refresh": "刷新",
     "connect": "连接",
@@ -71,6 +86,8 @@
     "noOutput": "命令无输出"
   },
   "messages": {
+    "keyTooLarge": "私钥不能超过 64 KiB",
+    "invalidKey": "请选择或粘贴完整的 OpenSSH 或 PEM 私钥，包含首尾标记。",
     "connectSuccess": "连接成功",
     "connectFailed": "连接失败",
     "disconnectSuccess": "已断开",

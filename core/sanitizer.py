@@ -25,14 +25,14 @@ _PATTERNS: List[Tuple[str, "re.Pattern[str]", int]] = [
     # 通用密钥赋值（api_key/password/secret/token = "..."）
     # 引号值完整匹配（含转义和空格）；无引号值保留长度门槛以避免匹配布尔/枚举。
     ("credential_assign", re.compile(
-        r"(?i)\b(api[_-]?key|passwd|password|secret|access[_-]?token|auth[_-]?token|private[_-]?key)"
+        r"(?i)\b(api[_-]?key|passwd|password|passphrase|secret|access[_-]?token|auth[_-]?token|private[_-]?key)"
         r"([\"']?\s*[=:]\s*)(\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s\"'}{,]{8,})"
     ), 0),
     # 私钥块
     ("private_key_block", re.compile(
-        r"-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY(?: BLOCK)?-----"
+        r"-----BEGIN (?:RSA |DSA |EC |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----"
         r"[\s\S]*?"
-        r"-----END (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY(?: BLOCK)?-----"
+        r"-----END (?:RSA |DSA |EC |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----"
     ), 0),
     # URL 内联凭证（scheme://user:pass@host）—— 记忆/便签中常见泄漏形式
     ("url_credential", re.compile(
@@ -45,7 +45,7 @@ _MASK = "****"
 # 脱敏快速预检：文本不含任何敏感特征子串时跳过全部正则（LLM 入向长文本高频路径）
 _SANITIZE_HINTS = (
     "sk-", "akia", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "eyj", "bearer",
-    "api_key", "apikey", "api-key", "passwd", "password", "secret", "token",
+    "api_key", "apikey", "api-key", "passwd", "password", "passphrase", "secret", "token",
     "private key", "private_key", "begin ", "://",
 )
 
