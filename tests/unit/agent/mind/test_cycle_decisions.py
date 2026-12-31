@@ -9,6 +9,8 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from agent.messages import build_entity_scope
+from agent.messages.presets import MessageGroupUser, MessageUser
 from agent.mind import cycle as cycle_mod
 from agent.mind.autonomous import Decision, DecisionType, MindTask, PendingMessage, SituationContext, TaskType
 from agent.mind.prefrontal_cortex import PrefrontalCortex
@@ -43,6 +45,17 @@ def _fake_mind() -> Any:
             pending_group=_PendingQueue(),
         ),
     )
+
+
+@pytest.fixture
+def inbox_mind(monkeypatch: pytest.MonkeyPatch) -> Any:
+    mind = _fake_mind()
+    entity = SimpleNamespace(add_conversations_num=lambda: 0, personality={}, uid=0)
+    mind.pfc = PrefrontalCortex(SimpleNamespace(get_anything=AsyncMock(return_value=entity)))
+    mind._schedule_next_cycle = Mock()
+    monkeypatch.setattr(cycle_mod, "active_goal_lines", AsyncMock(return_value=["计划"]))
+    monkeypatch.setattr(cycle_mod, "gather_situation", AsyncMock())
+    return mind
 
 
 @pytest.fixture(autouse=True)
@@ -238,8 +251,6 @@ async def test_direct_channel_owns_request_and_preserves_background_work(monkeyp
 
 @pytest.mark.parametrize("targets", [["user_webui:missing"], [None], ["qq:1", "user_qq:1", "bogus"]])
 async def test_invalid_or_duplicate_meta_targets_cover_real_pending_once(monkeypatch, targets):
-    from agent.messages import build_entity_scope
-
     mind = _fake_mind()
     mind.pfc = PrefrontalCortex(SimpleNamespace())
     scopes = [build_entity_scope("group", adapter, "1") for adapter in ("qq", "telegram")]
@@ -248,7 +259,7 @@ async def test_invalid_or_duplicate_meta_targets_cover_real_pending_once(monkeyp
     situation = SituationContext(pending_messages=[PendingMessage(scope=scope, preview="待处理") for scope in scopes],
                                  active_goals=["existing goal"])
     monkeypatch.setattr(cycle_mod, "active_goal_lines", AsyncMock(return_value=situation.active_goals))
-    monkeypatch.setattr(cycle_mod, "gather_situation", AsyncMock(return_value=situation))
+    monkeypatch.setattr(cycle_mod, "gather_situation", AsyncMock())
     monkeypatch.setattr(cycle_mod, "think_and_decide", AsyncMock(return_value=[
         Decision(type=DecisionType.REPLY, target=target) for target in targets]))
     from agent.mind.decisions import execute_decision
@@ -346,3 +357,117 @@ async def test_previous_decision_settled_the_next_target(monkeypatch) -> None:
     decisions = [Decision(type=DecisionType.REPLY, target=scope) for scope in targets]
     await cycle_mod.execute_decisions(mind, end, SituationContext(), decisions)
     assert end["decisions_executed"] == ["reply"] and not end["decisions_failed"]
+
+
+@pytest.mark.parametrize("stage", ["goals", "meta", "simultaneous", "dispatch"])
+async def test_new_input_invalidates_only_undispatched_work(
+    inbox_mind: Any, monkeypatch: pytest.MonkeyPatch, stage: str,
+) -> None:
+    mind = inbox_mind
+    pending = MindTask(TaskType.SELF_TASK, preview="检查计划")
+    mind.pfc.add_general_task(pending)
+    original = mind.pfc.peek_general_tasks()[0].task_key
+    user = MessageUser(uid="1", adapter_key="webui", text_content="先核对这条")
+    started, cleaned = asyncio.Event(), asyncio.Event()
+    action = Decision(type=DecisionType.SELF_TASK)
+
+    async def blocked(*args: object) -> None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0)
+            cleaned.set()
+
+    async def decide(*args: object) -> list[Decision]:
+        if stage == "simultaneous":
+            await mind.pfc.add_task(user)
+        return [action]
+
+    async def emit(event: str, payload: dict) -> None:
+        if event == cycle_mod.EVENT_THINKING_DECISION:
+            await mind.pfc.add_task(user)
+
+    monkeypatch.setattr(cycle_mod, "think_and_decide", blocked if stage == "meta" else decide)
+    if stage == "goals":
+        monkeypatch.setattr(cycle_mod, "active_goal_lines", blocked)
+    if stage == "dispatch":
+        monkeypatch.setattr(cycle_mod.event_bus, "emit", emit)
+
+    end: dict[str, Any] = {}
+    async with asyncio.timeout(2):
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(cycle_mod.run_cycle(mind, end, is_heartbeat=stage == "meta"))
+            if stage in {"goals", "meta"}:
+                await started.wait()
+                await mind.pfc.add_task(user)
+    assert cleaned.is_set() == (stage in {"goals", "meta"})
+    assert end["reason"] == "direct_input" and mind.pfc.has_pending_scope(user.entity_scope)
+    assert mind.pfc.peek_general_tasks()[0].task_key == original
+    mind.driver.request_cycle.assert_called_once_with()
+    mind._schedule_next_cycle.assert_not_called()
+    cycle_mod.execute_safely.assert_not_awaited()
+
+
+async def test_targeted_resumes_yield_between_replies_and_keep_other_work(
+    inbox_mind: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent.channel.reply_policy import ReplyPolicy
+
+    monkeypatch.setattr("agent.channel.reply_policy.get_reply_policy", lambda adapter: ReplyPolicy(direct_reply=True))
+    mind = inbox_mind
+    pfc = mind.pfc
+    first = build_entity_scope("group", "qq", "room")
+    second = build_entity_scope("user", "webui", "other")
+    pfc.queue_notification(first, "qq", "定时提醒", ts_ns=10)
+    pfc.queue_notification(first, "qq", "后台完成", ts_ns=30)
+    pfc.queue_notification(second, "webui", "后台进度", ts_ns=20)
+    task = MindTask(TaskType.PROFILE, preview="整理画像")
+    pfc.add_general_task(task)
+    mention = MessageGroupUser(uid="2", group_id="room2", adapter_key="qq", to_me=True, text_content="新问题")
+    order: list[str] = []
+
+    async def execute(_mind: Any, decision: Decision) -> bool:
+        assert decision.type == DecisionType.REPLY and decision.target
+        assert pfc.consume_scope_task(decision.target)
+        if decision.target == first:
+            await pfc.add_task(mention)
+            await asyncio.sleep(0)
+        order.append(decision.target)
+        return True
+
+    monkeypatch.setattr(cycle_mod, "execute_safely", execute)
+    end: dict[str, Any] = {}
+    await cycle_mod.run_cycle(mind, end)
+    assert order == [first] and end["decisions_deferred"] == ["reply"]
+    assert pfc.has_pending_scope(second)
+    await cycle_mod.run_cycle(mind, {})
+    await cycle_mod.run_cycle(mind, {})
+    assert order == [first, mention.entity_scope, second]
+    assert pfc.peek_general_tasks() == [task] and not pfc.pending_scopes()
+    cycle_mod.active_goal_lines.assert_not_awaited()
+    cycle_mod.gather_situation.assert_not_awaited()
+
+
+async def test_platform_events_and_background_results_do_not_interrupt_planning(
+    inbox_mind: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mind = inbox_mind
+    event = MessageUser(uid="1", adapter_key="qq", text_content="平台公告", message_kind="system")
+    await mind.pfc.add_task(event)
+    other = build_entity_scope("user", "webui", "other")
+
+    async def decide(_mind: Any, situation: SituationContext) -> list[Decision]:
+        assert [m.scope for m in situation.pending_messages] == [event.entity_scope]
+        mind.pfc.queue_notification(other, "webui", "结果", ts_ns=100)
+        await mind.pfc.add_task(MessageGroupUser(uid="2", group_id="room", adapter_key="qq", text_content="闲聊"))
+        await mind.pfc.add_task(MessageUser(uid="2", adapter_key="qq", text_content="平台事件", message_kind="event"))
+        return [Decision(type=DecisionType.REPLY, target=event.entity_scope)]
+
+    monkeypatch.setattr(cycle_mod, "think_and_decide", decide)
+    end: dict[str, Any] = {}
+    await cycle_mod.run_cycle(mind, end)
+    assert end["decisions_executed"] == ["reply"] and mind.pfc.has_pending_scope(other)
+    cycle_mod.active_goal_lines.assert_awaited_once()
+    cycle_mod.gather_situation.assert_awaited_once()
+    mind.driver.request_cycle.assert_not_called()

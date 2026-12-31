@@ -74,6 +74,7 @@ async def test_events_remain_pending_without_speaker_or_profile_attribution(kind
     await pfc.add_task(message)
     signal = pfc.get_pending_signal(message.entity_scope)
     assert signal.kind == kind and signal.last_addressed_ts_ns == 0
+    assert not signal.first_resume_ns
     assert pfc.peek_all_tasks()[0][0] == message.entity_scope
     assert pfc.get_group_recent_senders(message.entity_scope) == []
     pfc.everything_data.get_anything.assert_not_awaited()
@@ -92,6 +93,24 @@ async def test_internal_notification_replaces_preview_without_claiming_user_spee
     assert signal.last_addressed_ts_ns == message.created_ts_ns
     assert signal.first_unread_ts_ns == message.created_ts_ns
     assert pfc.get_group_recent_senders(message.entity_scope) == [("user", "")]
+
+
+async def test_partial_ack_keeps_only_the_remaining_resume_requests() -> None:
+    pfc = _pfc()
+    event = MessageUser(uid="1", adapter_key="qq", message_kind="system", text_content="同名公告", created_ts_ns=20)
+    event._conversation_row_id = 12
+    scope = event.entity_scope
+    await pfc.add_task(event)
+    assert pfc.queue_notification(scope, "qq", "同名公告", ts_ns=20, replay=True)
+    assert not pfc.queue_notification(scope, "qq", "同名公告", ts_ns=20, replay=True)
+    pfc.queue_notification(scope, "qq", "完成结果", ts_ns=30)
+    assert pfc.get_pending_signal(scope).first_resume_ns == 20
+    assert not pfc.consume_scope_task(scope, through_ts=20, row_ids=frozenset())
+    assert pfc.get_pending_signal(scope).first_resume_ns == 30
+    assert not pfc.consume_scope_task(scope, through_ts=30, row_ids=frozenset())
+    remaining = pfc.get_pending_signal(scope)
+    assert remaining.row_ids == {12} and not remaining.first_resume_ns
+    assert not pfc.has_pending_direct_input()
 
 
 @pytest.mark.parametrize("arrival", ["user_first", "notice_first", "platform_event"])

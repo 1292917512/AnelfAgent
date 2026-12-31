@@ -188,17 +188,11 @@ class TestCycleBodyDeciding:
             active_goals=["g1"],
         )
 
-        async def _gather(_mind, *, is_heartbeat: bool = False) -> SituationContext:
+        async def _gather(_mind: Mind, pending: SituationContext) -> None:
             seen.append(mind.phase)
-            return situation
+            assert pending.active_goals == situation.active_goals
 
-        mind.pfc = SimpleNamespace(
-            peek_all_tasks=lambda: [("group_webui:g1", 1, "g1", "hi")],
-            peek_general_tasks=lambda: [],
-            pending_analysis=[],
-            get_adapter_key=lambda scope: "webui",
-            get_pending_signal=lambda scope: None,
-        )
+        mind.pfc.pending_group.append(situation.pending_messages[0].scope)
         monkeypatch.setattr(cycle, "active_goal_lines", AsyncMock(return_value=["g1"]))
         monkeypatch.setattr(cycle, "gather_situation", _gather)
         monkeypatch.setattr(cycle, "think_and_decide", AsyncMock(

@@ -40,9 +40,9 @@ class FakePFC(PrefrontalCortex):
         return self.clips
 
     def set_message_preview(
-        self, scope: str, preview: str, *, created_ts_ns: int | None = None, kind: str = "",
+        self, scope: str, preview: str, *, created_ts_ns: int | None = None, kind: str = "", resume_reply: bool = False,
     ) -> None:
-        assert kind == "system"
+        assert kind == "system" and resume_reply
         self.previews[scope] = preview
 
     def set_adapter_key(self, scope: str, channel: str) -> None:

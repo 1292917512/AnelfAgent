@@ -96,6 +96,7 @@ class PrefrontalCortex:
         self.message_revision = 0
         self.last_revision_row_id = 0
         self._on_direct_input = on_direct_input
+        self._direct_input_waiters: set[asyncio.Event] = set()
 
         # 通用任务（错误反馈、AI 自主任务、画像分析等）
         self._general_tasks: dict[str, MindTask] = {}
@@ -387,7 +388,7 @@ class PrefrontalCortex:
     def queue_notification(self, scope: str, channel: str, preview: str, *, ts_ns: int, replay: bool = False) -> bool:
         """登记已保留的通知。重启后重建信号，同一进程仍在等待的通知只唤醒一次。"""
         if replay and (signal := self._pending_signals.get(scope)) and any(
-            item.kind == "system" and item.ts == ts_ns and item.preview == preview
+            item.resume_reply and item.ts == ts_ns and item.preview == preview
             for item in signal.inputs.values()
         ):
             return False
@@ -395,10 +396,20 @@ class PrefrontalCortex:
             self.pending_group.append(scope)
         else:
             self.pending_user.append(scope)
-        self.set_message_preview(scope, preview, created_ts_ns=ts_ns, kind="system")
+        self.set_message_preview(scope, preview, created_ts_ns=ts_ns, kind="system", resume_reply=True)
         if channel:
             self.set_adapter_key(scope, channel)
         return True
+
+    @contextmanager
+    def watch_direct_input(self) -> Iterator[asyncio.Event]:
+        """只监听登记之后新到的私聊和点名。读者自行决定在哪个边界让路。"""
+        event = asyncio.Event()
+        self._direct_input_waiters.add(event)
+        try:
+            yield event
+        finally:
+            self._direct_input_waiters.discard(event)
 
     async def add_task(
         self, anything: Everything, *following: Everything, on_queued: Callable[[], None] | None = None,
@@ -435,6 +446,9 @@ class PrefrontalCortex:
 
         with optional_input_step(anything, "工具标签"):
             self._scan_message_tags(str(anything))
+        if item.addressed:
+            for event in self._direct_input_waiters:
+                event.set()
         if not group or item.to_me:
             self.message_revision += 1
             if self._on_direct_input is not None:
@@ -815,13 +829,14 @@ class PrefrontalCortex:
         return scopes
 
     def set_message_preview(
-        self, scope: str, preview: str, *, created_ts_ns: int | None = None, kind: str = "",
+        self, scope: str, preview: str, *, created_ts_ns: int | None = None, kind: str = "", resume_reply: bool = False,
     ) -> None:
         """登记待处理预览与到达水位，保留异步写入期间更新的消息。"""
         if scope:
             signal = self._pending_signals.get(scope) or PendingSignal()
             if created_ts_ns is not None and kind and (signal.inputs or signal.created_ts_ns <= created_ts_ns):
-                signal.record(PendingInput(created_ts_ns, preview, signal.adapter_key, kind=kind))
+                signal.record(PendingInput(created_ts_ns, preview, signal.adapter_key, kind=kind,
+                                           resume_reply=resume_reply))
             elif created_ts_ns is None or created_ts_ns >= signal.created_ts_ns:
                 signal.created_ts_ns = created_ts_ns or signal.created_ts_ns
                 signal.preview, signal.kind = preview, kind

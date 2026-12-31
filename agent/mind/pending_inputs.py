@@ -64,6 +64,7 @@ class PendingInput:
     notified_ns: int = 0
     presented_ns: int = 0
     deferred: bool = False
+    resume_reply: bool = False
 
     @property
     def waiting_since_ns(self) -> int:
@@ -98,6 +99,7 @@ class PendingSignal:
     created_ts_ns: int = 0
     first_unread_ts_ns: int = 0
     first_direct_queued_ns: int = 0
+    first_resume_ns: int = 0
     latest_addressed: PendingInput | None = field(default=None, repr=False)
     latest_chat: PendingInput | None = field(default=None, repr=False)
     inputs: dict[int, PendingInput] = field(default_factory=dict, repr=False)
@@ -200,7 +202,7 @@ class PendingSignal:
     @property
     def waiting_since_ns(self) -> int:
         """有定向来信时，排队时长不计入更早的群聊闲谈。"""
-        return self.first_direct_queued_ns or self.first_unread_ts_ns
+        return self.first_direct_queued_ns or self.first_unread_ts_ns or self.first_resume_ns
 
     def timing_input(self) -> PendingInput | None:
         """从本进程最早收到的定向来信计时，未被点名的会话才用普通输入。"""
@@ -246,6 +248,8 @@ class PendingSignal:
     def record(self, item: PendingInput, *, key: int = 0) -> None:
         key = item.row_id or key or next(_TRANSIENT_KEYS)
         self.inputs[key] = item
+        if item.resume_reply:
+            self.first_resume_ns = min(self.first_resume_ns or item.ts, item.ts)
         if item.kind != "system":
             self.first_unread_ts_ns = min(self.first_unread_ts_ns or item.ts, item.ts)
         if item.addressed:

@@ -872,6 +872,37 @@ async def test_shutdown_rejects_new_work_and_preserves_unconsumed_messages():
     assert not mind.driver.is_busy
 
 
+async def test_shutdown_drains_pending_decision_without_claiming_work(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent.mind import cycle
+
+    mind = _fake_mind()
+    mind.set_phase = Mock()
+    mind._autonomous_cycle = MethodType(Mind._autonomous_cycle, mind)
+    pending = MindTask(TaskType.SELF_TASK, preview="保留待办")
+    mind.pfc.add_general_task(pending)
+    started, closed = asyncio.Event(), asyncio.Event()
+
+    async def decide(*args: object) -> None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0)
+            closed.set()
+
+    monkeypatch.setattr(cycle, "active_goal_lines", AsyncMock(return_value=[]))
+    monkeypatch.setattr(cycle, "gather_situation", AsyncMock())
+    monkeypatch.setattr(cycle, "think_and_decide", decide)
+    mind.driver.request_cycle()
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+    finally:
+        await asyncio.wait_for(mind.driver.close(), 2)
+    assert closed.is_set() and not mind.driver.is_busy and not mind.pfc._direct_input_waiters
+    assert mind.pfc.peek_general_tasks() == [pending]
+    mind._schedule_next_cycle.assert_not_called()
+
+
 async def test_failed_interleaved_reply_keeps_work_and_recovers_without_repeating_maintenance():
     mind = _fake_mind()
     scope = build_entity_scope("user", "arbitrary", "shared")
