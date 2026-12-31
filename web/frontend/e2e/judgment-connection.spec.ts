@@ -88,12 +88,14 @@ test("judgment providers support local models, isolated health and complete edit
   await expect(dialog.getByText("Test failed", { exact: true })).toBeVisible();
   await dialog.getByRole("button", { name: "Close", exact: true }).click();
   await expect(local.getByText("Connection failed · skipped", { exact: true })).toBeVisible();
-  await expect(local.getByText(/next background check/)).toBeVisible();
+  await expect(local.getByText(/Next background check/)).toHaveCount(0);
   await expect(page.getByRole("list", { name: "Model priority" }).getByRole("listitem").first()).toContainText("Cloud Jev");
   await page.getByLabel("Add candidate model", { exact: true }).selectOption("local");
   await page.getByRole("button", { name: "Move Local decision up", exact: true }).click();
   await expect(page.getByRole("list", { name: "Model priority" }).getByRole("listitem").first()).toContainText("Local decision");
   expect(catalog.fallback_models).toEqual(["cloud"]);
+  await expect(page.getByRole("combobox", { name: "Default judgment model", exact: true })).toHaveValue("local");
+  await expect(local.getByText(/Next background check/)).toBeVisible();
   await page.screenshot({ path: info.outputPath("judgment-offline.png"), animations: "disabled" });
   await local.getByRole("button", { name: "Test", exact: true }).first().click();
   dialog = page.getByRole("dialog", { name: "Check connectivity · local" });
@@ -172,13 +174,25 @@ test("judgment providers support local models, isolated health and complete edit
   await expect(page.getByRole("article", { name: "Renamed cloud" })).toBeVisible();
 });
 
-test("judgment request timeouts do not claim the network is offline", async ({ page }) => {
+test("choosing a default preserves per-model timeout and rate-limit facts without probing", async ({ page }) => {
   const catalog: JudgmentCatalog = {
     providers: { cloud: { name: "Cloud decision", base_url: "https://api.typesafe.ai", api_key: "********", use_proxy: false, models: { cloud: { name: "Cloud Jev", model: "jev-latest" } } } },
     default_model: "cloud", fallback_models: [], revision: "1",
-    health: { cloud: { status: "offline", cause: "timeout", check_kind: "inference", checked_at: Date.now() / 1000,
-      retry_at: Date.now() / 1000 + 300, latency_ms: 2000, error: "Assessment deadline exceeded", } },
+    health: {
+      cloud: { status: "offline", cause: "timeout", check_kind: "inference", checked_at: Date.now() / 1000,
+        retry_at: Date.now() / 1000 + 300, latency_ms: 2000, error: "Assessment deadline exceeded" },
+      second: { status: "offline", cause: "network", http_status: 429, checked_at: Date.now() / 1000,
+        retry_at: Date.now() / 1000 + 60, latency_ms: 90, error: "HTTP 429" },
+    },
   };
+  catalog.providers.backup = { name: "Backup provider", base_url: "https://example.invalid", api_key: "", use_proxy: false,
+    models: { second: { name: "Backup model", model: "decision-model" } } };
+  await page.route("**/api/judgment/default", (route) => {
+    expect(route.request().postDataJSON()).toEqual({ model_id: "second" });
+    catalog.default_model = "second";
+    catalog.revision = "2";
+    return route.fulfill({ json: catalog });
+  });
   let modelCalls = 0;
   await page.route("**/api/judgment/providers", (route) => route.fulfill({ json: catalog }));
   await page.route("**/api/judgment/test", (route) => { modelCalls++; return route.fulfill({ json: {} }); });
@@ -187,6 +201,14 @@ test("judgment request timeouts do not claim the network is offline", async ({ p
   await expect(provider.getByText("Request timed out · skipped", { exact: true })).toBeVisible();
   await expect(provider.getByText(/does not establish that the service is offline/)).toBeVisible();
   await expect(provider.getByText("Connection failed · skipped", { exact: true })).not.toBeVisible();
+  const select = page.getByRole("combobox", { name: "Default judgment model", exact: true });
+  await select.selectOption("second");
+  const backup = page.getByRole("article", { name: "Backup provider" });
+  await expect(backup.getByText("First choice", { exact: true })).toBeVisible();
+  await expect(select).toHaveValue("second");
+  await expect(backup.getByText("Rate limited · temporarily skipped", { exact: true })).toBeVisible();
+  await expect(backup.getByText(/Eligible for the next request/)).toBeVisible();
+  await expect(provider.getByText(/Next background check/)).toHaveCount(0);
   expect(modelCalls).toBe(0);
 });
 

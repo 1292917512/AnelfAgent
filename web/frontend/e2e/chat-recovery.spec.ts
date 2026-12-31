@@ -382,7 +382,7 @@ test("chat context distinguishes a cache miss from missing usage without reusing
   await expect(tokens).toContainText("Thinking High");
 });
 
-test("Jev and model progress settle on the matching terminal delta even when the history read is late", async ({ page }) => {
+test("Judgment and model progress settle on the matching terminal delta even when the history read is late", async ({ page }) => {
   await installEventStream(page);
   let phase = "replying";
   let cid = "";
@@ -415,7 +415,7 @@ test("Jev and model progress settle on the matching terminal delta even when the
     entries: [hook], entry_count: 1, truncated: false };
   const epoch = "test";
   await emit("activity", { epoch, run });
-  await expect(chat.getByText("Jev is assessing the request", { exact: false })).toBeVisible();
+  await expect(chat.getByText("Assessing the request", { exact: false })).toBeVisible();
   const model = { id: "model", kind: "model", name: "Actual model", ts, status: "done", reasoning_effort: "high", duration_ms: 1300,
     usage: { total_input_tokens: 100, cache_observable: true, cache_read_input_tokens: 70 } };
   await emit("activity", { epoch, run: { ...run, revision: 2, entries: [{ ...hook, status: "done", duration_ms: 320 }, model] } });

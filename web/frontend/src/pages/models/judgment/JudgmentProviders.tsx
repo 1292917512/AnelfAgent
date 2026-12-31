@@ -12,7 +12,7 @@ import { JudgmentProviderEditor } from "./JudgmentProviderEditor";
 import { JudgmentTestResultCard } from "./JudgmentTestResultCard";
 import { JudgmentTrial } from "./JudgmentTrial";
 
-function ModelHealth({ health }: { health?: JudgmentHealth }) {
+function ModelHealth({ health, selected }: { health?: JudgmentHealth; selected: boolean }) {
   const { t } = useTranslation("models");
   const status = health?.status ?? "unknown";
   const timeout = status === "offline" && health?.cause === "timeout" && health.check_kind === "inference";
@@ -26,7 +26,7 @@ function ModelHealth({ health }: { health?: JudgmentHealth }) {
     {reachable && <p className="text-muted">{t("judgment.reachableHint")}</p>}
     {timeout && <p className="text-muted">{t("judgment.requestTimeoutHint")}</p>}
     {status === "offline" && health?.error && <p className={`break-words ${timeout || limited ? "text-warn" : "text-danger"}`}>{health.error}</p>}
-    {health?.retry_at ? <p className="text-muted">{t(limited ? "judgment.retryAfter" : "judgment.nextCheck", { time: new Date(health.retry_at * 1000).toLocaleTimeString() })}</p> : null}
+    {health?.retry_at && (limited || selected) ? <p className="text-muted">{t(limited ? "judgment.retryAfter" : "judgment.nextCheck", { time: new Date(health.retry_at * 1000).toLocaleTimeString() })}</p> : null}
   </div>;
 }
 
@@ -78,7 +78,23 @@ export function JudgmentProviders({ catalog, error, revision }: { catalog?: Judg
           <Button size="icon" variant="ghost" aria-label={t("judgment.deleteNamed", { name: provider.name })} onClick={() => setRemoving(pid)}><Trash2 size={14} /></Button>
         </div>
         <div className="border-t border-border px-4 py-2 text-xs text-muted">{t(`judgment.protocols.${provider.protocol ?? "typesafe"}`)}</div>
-        <div className="divide-y divide-border border-t border-border">{Object.entries(provider.models).map(([mid, model]) => <div key={mid} className="flex flex-wrap items-center gap-3 px-4 py-3"><div className="min-w-0 flex-1"><p className="break-words text-sm text-heading">{model.name || model.model}</p><p className="break-all text-xs font-mono text-muted">{mid} · {model.model}</p><p className="mt-1 text-xs text-muted">{t(model.supports_vision ? "judgment.vision" : "judgment.textOnly")}{model.supports_box && ` · ${t("judgment.box")}`}</p><ModelHealth health={catalog?.health?.[mid]} /></div>{catalog?.default_model === mid && <Badge variant="info">{t("judgment.defaultBadge")}</Badge>}<Button size="sm" onClick={() => setTesting({ id: mid, model })}>{t("judgment.testModel")}</Button></div>)}</div>
+        <div className="divide-y divide-border border-t border-border">
+          {Object.entries(provider.models).map(([mid, model]) => {
+            const primary = catalog?.default_model === mid;
+            return <div key={mid} className="flex flex-wrap items-center gap-3 px-4 py-3">
+              <div className="min-w-0 flex-1">
+                <p className="break-words text-sm text-heading">{model.name || model.model}</p>
+                <p className="break-all text-xs font-mono text-muted">{mid} · {model.model}</p>
+                <p className="mt-1 text-xs text-muted">
+                  {t(model.supports_vision ? "judgment.vision" : "judgment.textOnly")}{model.supports_box && ` · ${t("judgment.box")}`}
+                </p>
+                <ModelHealth health={catalog?.health?.[mid]} selected={primary || !!catalog?.fallback_models.includes(mid)} />
+              </div>
+              {primary && <Badge variant="info">{t("judgment.defaultBadge")}</Badge>}
+              <Button size="sm" onClick={() => setTesting({ id: mid, model })}>{t("judgment.testModel")}</Button>
+            </div>;
+          })}
+        </div>
       </article>)}
     </div>
     {editor !== null && <JudgmentProviderEditor id={editor} provider={catalog?.providers[editor]} onClose={() => setEditor(null)} />}

@@ -35,6 +35,7 @@ function JudgmentConnection({ revision }: { revision: string }) {
   });
 
   const status = statusQuery.data;
+  const native = status?.provider_id && status.model_id ? `${status.provider_id} / ${status.model_id}` : status?.base_url;
 
   return (
       <div className="rounded-md border border-border bg-card p-4 space-y-3">
@@ -68,7 +69,7 @@ function JudgmentConnection({ revision }: { revision: string }) {
         {status && !status.error && (
           <div className="text-xs text-muted font-mono break-all">
             {status.channel === "typesafe"
-              ? `${status.provider_id} / ${status.model_id} · ${status.model}`
+              ? `${native} · ${status.model}`
               : status.channel === "llm_fallback"
                 ? status.fallback_model || t("judgment.defaultChain")
                 : t(`judgment.channel.${status.channel}`)}

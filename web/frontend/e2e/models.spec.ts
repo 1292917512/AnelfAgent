@@ -389,7 +389,7 @@ for (const browseFirst of [true, false]) test(`remote model cache stays consiste
   await expect(page.getByText("other-model", { exact: true })).toBeVisible();
 });
 
-test("model editor offers only verified effort levels and saves the Jev preference", async ({ page }) => {
+test("model editor offers only verified effort levels and saves the automatic judgment preference", async ({ page }) => {
   const contract = { param: "reasoning_effort", map: { low: "low", high: "high" }, off: "none" };
   let generated = false;
   const requests: unknown[] = [];
@@ -409,7 +409,7 @@ test("model editor offers only verified effort levels and saves the Jev preferen
   await page.getByRole("button", { name: "Edit", exact: true }).last().click();
   const editor = page.getByRole("dialog", { name: /Edit Model Config/ });
   const level = editor.getByRole("combobox", { name: "Thinking Level", exact: true });
-  const auto = editor.getByRole("switch", { name: "Adjust with Jev" });
+  const auto = editor.getByRole("switch", { name: "Adjust with the judgment model" });
   await expect(level).toHaveValue("");
   await expect(level.locator('option[value="low"]')).toHaveCount(0);
   await expect(auto).toBeDisabled();

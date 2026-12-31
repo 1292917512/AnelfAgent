@@ -284,7 +284,7 @@ test("failed delivery stays inspectable without treating a deferred wait or time
   const issues = execution.getByRole("button", { name: "View details: Tool issues this round" });
   await expect(issues).toHaveText("2");
   await expect(execution.locator(".activity-tool-trigger")).toHaveText([
-    /send_messageFailed/, /Wait deferred/, /Accepted/, /Wait timed out/, /Unconfirmed/,
+    /send_messageFailed/, /^wait_background_tasksDeferred$/, /Accepted/, /Wait timed out/, /Unconfirmed/,
   ]);
   await expect(execution.locator(".activity-tool .text-ok")).toHaveCount(0);
   await expect(execution.locator(".activity-heading")).toBeInViewport();

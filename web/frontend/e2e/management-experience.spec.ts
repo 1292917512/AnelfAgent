@@ -322,6 +322,11 @@ test("goal forms fit narrow screens and share keyboard-accessible switches", asy
 
 test("maintenance confirmations retain their content while exiting and only submit after confirmation", async ({ page }, info) => {
   let rebuilds = 0;
+  let vectorRebuilds = 0;
+  await page.route("**/api/memory/embedding/rebuild", (route) => {
+    vectorRebuilds++;
+    return route.fulfill({ json: {} });
+  });
   await page.route("**/api/memory/health", (route) => route.fulfill({ json: { type_counts: {}, total_memories: 0 } }));
   await page.route("**/api/memory/index/status", (route) => route.fulfill({ json: {} }));
   await page.route("**/api/memory/index/resync?*", (route) => {
@@ -334,11 +339,12 @@ test("maintenance confirmations retain their content while exiting and only subm
       document.documentElement.dataset.lastDialogExit = event.target.textContent ?? "";
     }
   }));
-  await page.getByRole("button", { name: "Rebuild Vectors", exact: true }).click();
-  const vectors = page.getByRole("dialog", { name: "Rebuild Vectors", exact: true });
+  await page.getByRole("button", { name: "Rebuild all vectors", exact: true }).click();
+  const vectors = page.getByRole("dialog", { name: "Rebuild all vectors", exact: true });
   await vectors.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(vectors).toBeHidden();
-  await expect.poll(() => page.evaluate(() => document.documentElement.dataset.lastDialogExit)).toContain("This wipes ALL memory vectors");
+  await expect.poll(() => page.evaluate(() => document.documentElement.dataset.lastDialogExit)).toContain("Clear the vectors for memories, files, chat history and stickers?");
+  expect(vectorRebuilds).toBe(0);
   const trigger = page.getByRole("button", { name: "Full Rebuild", exact: true });
   await trigger.click();
   const dialog = page.getByRole("dialog", { name: "Full Rebuild", exact: true });

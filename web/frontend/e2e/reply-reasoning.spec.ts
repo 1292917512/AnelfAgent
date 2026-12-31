@@ -52,7 +52,7 @@ test("chat overrides stay with their model and do not overwrite global reasoning
   expect(updates).toEqual([]);
   await expect(page.getByRole("combobox", { name: "Thinking Level", exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: /Generate contract/ })).toHaveCount(0);
-  const toggle = page.getByRole("switch", { name: "Adjust with Jev" });
+  const toggle = page.getByRole("switch", { name: "Adjust with the judgment model" });
   await toggle.click();
   await expect(toggle).toBeChecked();
   await expect(page.getByRole("spinbutton")).toHaveCount(0);
@@ -121,7 +121,7 @@ test("a missing contract locks the workspace until a single full check succeeds"
   await openWebChat(page);
   await page.getByRole("button", { name: "Thinking Level", exact: true }).click();
   const level = page.getByRole("slider", { name: "Thinking level for this chat", exact: true });
-  const toggle = page.getByRole("switch", { name: "Adjust with Jev" });
+  const toggle = page.getByRole("switch", { name: "Adjust with the judgment model" });
   const generate = page.getByRole("button", { name: "Generate contract (uses quota)" });
   const follow = page.getByRole("switch", { name: "Use model default" });
   await expect(follow).toBeChecked();
