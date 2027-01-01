@@ -8,6 +8,7 @@ import { QueryError } from "@/components/common/AsyncState";
 import { memoryApi } from "@/lib/api";
 import { ConversationReader } from "./conversation/ConversationReader";
 import { ConversationSearch } from "./conversation/ConversationSearch";
+import { conversationPreview } from "./conversation/content";
 import { highlightText } from "@/components/common/highlightText";
 
 const DIRECTORY_SIZE = 18;
@@ -73,6 +74,7 @@ function ConversationDirectory({ keyword, page, focusTarget }: {
         const key = JSON.stringify([scope.scope_type, scope.scope_id]);
         const Icon = scope.scope_type === "group" ? Users : MessageCircle;
         const stamp = new Date(scope.last_ts / 1e6);
+        const preview = conversationPreview(scope.preview, type => t("archive.media." + type));
         return <Link key={key} to={"?" + next} state={{ conversationList: true }} onClick={() => { focusTarget.current = key; }}
           ref={element => { if (element && focusTarget.current === key) { element.focus(); focusTarget.current = ""; } }}
           className="group flex min-w-0 flex-col gap-3 rounded-xl border border-border bg-card p-4 text-left shadow-sm transition-colors hover:border-accent/60 hover:bg-elevated">
@@ -84,7 +86,9 @@ function ConversationDirectory({ keyword, page, focusTarget }: {
             </div>
             <ChevronRight size={16} className="shrink-0 text-muted group-hover:text-accent" />
           </div>
-          <p className="line-clamp-2 min-h-10 text-sm leading-5 text-foreground [overflow-wrap:anywhere]">{highlightText(scope.preview, keyword)}</p>
+          <p className="line-clamp-2 min-h-10 text-sm leading-5 text-foreground [overflow-wrap:anywhere]">
+            {highlightText(preview || t(bodyMatch ? "archive.originalMatch" : "archive.emptyContent"), keyword)}
+          </p>
           <div className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3 text-xs text-muted">
             <span>{t(bodyMatch ? "archive.matchCount" : "messageCount", { count: scope.count })}</span>
             <time dateTime={stamp.toISOString()} className="flex items-center gap-1.5"><Clock3 size={12} />{date.format(stamp)}</time>

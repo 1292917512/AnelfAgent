@@ -190,6 +190,13 @@ Web 对话首屏与向前翻页每批 40 条。补同步使用已归并的服务
 
 聊天附件在上传期间使用本地临时预览，上传成功后改用服务端返回的媒体 URL 并释放临时地址；
 消息 Markdown 不持有 blob URL。历史附件保留工作区文件引用，图片放大预览复用统一弹窗的焦点与关闭管理。
+用户上传的站内附件由 `services.file_references.message_uploads` 解析，历史回填时用正文和
+`attachments` 一起替换发送时的临时预览。仅含附件的消息也参与时间线和换向折叠。
+
+会话记录的正文、发送者、引用和尾部附件由 `memory/conversation/content.ts` 统一整理。
+列表摘录可能在字段中间截断，只显示可辨识的附件类型。阅读页及前后消息保留原文入口，
+提及只在同一会话内能明确对应时显示姓名。上传目录中的媒体复用已鉴权的文件接口，
+外链媒体在用户打开时才加载，其他服务器路径不拼成访问地址。展示转换不写回历史。
 
 工作区实时过程经 `core.activity` 事件投影到 `services.workspace_activity` 的有界内存记录。
 SSE 与 WebSocket 在出队时由 `services.activity_stream.ActivityStreamEncoder` 按连接编码：

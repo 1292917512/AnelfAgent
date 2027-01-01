@@ -48,7 +48,7 @@ test("the conversation directory searches stored messages and restores the resul
   await expect(context.locator("article[aria-current=true]")).toContainText("Budget decision");
   await context.getByRole("button", { name: "Close", exact: true }).click();
   await expect(context).toBeHidden();
-  await page.getByText("Original record", { exact: true }).click();
+  await page.getByRole("button", { name: "Original record" }).click();
   await expect(page.getByText(/\[uid:7\]/)).toBeVisible();
   await page.getByRole("button", { name: "Date range" }).click();
   await page.getByLabel("From", { exact: true }).fill("2026-08-01");
@@ -69,6 +69,75 @@ test("the conversation directory searches stored messages and restores the resul
   await expect(page.getByRole("table")).toBeVisible();
   await page.goBack();
   await expect(search).toHaveValue(keyword);
+});
+
+test("archive reads channel attachments without contacting their hosts until requested", async ({ page, isMobile }, info) => {
+  if (isMobile) await page.setViewportSize({ width: 360, height: 780 });
+  const stamp = 1788000000000000000;
+  const url = "https://cdn.example.test/download?fileid=picture&sig=" + "x".repeat(180);
+  const body = "\n引用内容：Earlier message\nLook [at_uid:32]\n[media_type:image][media_path:" + url + "]"
+    + "\n[media_type:image][media_path:https://cdn.example.test/expired][media_hint:web_download(url=media_path)]";
+  const content = "[channel:sample][uid:7][name:Robin][reply_to:11]" + body;
+  const photo = "/api/chat/files/image/local.png";
+  const hits: string[] = [];
+  const image = { contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="90"><rect width="120" height="90" fill="teal"/></svg>' };
+  await page.route("https://**/*", route => {
+    hits.push(route.request().url());
+    return route.fulfill(route.request().url() === url ? image : { status: 410 });
+  });
+  await page.route("**/api/chat/files/image/local.png", route => route.fulfill(image));
+  await page.route("**/api/memory/conversations/scopes?*", route => route.fulfill({ json: [
+    { scope_type: "group", scope_id: "Sample", count: 3, last_ts: stamp, preview: body.slice(0, 140) },
+  ] }));
+  const rows = [
+    { id: 8, role: "assistant", content: "`[at_uid:example]`", ts_ns: stamp, cursor_ts: String(stamp) },
+    { id: 9, role: "user", content: "[channel:sample][uid:32][name:Ari]\n[media_type:image][media_path:/local/a.png]",
+      display_content: "\n[media_type:image][media_path:/local/a.png]", ts_ns: stamp, cursor_ts: String(stamp),
+      uploads: { "/local/a.png": { media_type: "image", url: photo, caption: "local.png" } },
+      media: { media_type: "image", url: photo, caption: "A picture" } },
+    { id: 10, role: "user", content, display_content: body, ts_ns: stamp, cursor_ts: String(stamp) },
+  ];
+  await page.route("**/api/memory/conversations?*", route => route.fulfill({ json: rows }));
+  await page.goto("/webui/memory?tab=conv");
+  const entry = page.getByRole("link").filter({ hasText: "Sample" });
+  await expect(entry).toContainText("Image");
+  await expect(entry).not.toContainText("media_path");
+  await entry.click();
+  const row = page.locator('[data-history-message="10"]');
+  const gallery = row.getByRole("list", { name: "Attachments" });
+  await expect(row.locator("header")).toContainText("Robin");
+  await expect(row.locator("blockquote")).toHaveText("Earlier message");
+  await expect(row).toContainText("Look @Ari");
+  await expect(row.getByTitle("32", { exact: true })).toHaveText("@Ari");
+  await expect(row).not.toContainText(/media_|fileid=|web_download/);
+  await expect(page.locator('[data-history-message="8"] code')).toHaveText("[at_uid:example]");
+  await expect(page.locator('[data-history-message="9"] img')).toHaveAttribute("alt", "Preview local.png");
+  await expect(gallery.getByRole("listitem")).toHaveCount(2);
+  expect(hits).toEqual([]);
+  expect(await row.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await page.screenshot({ path: info.outputPath("conversation-attachments.png") });
+  const preview = gallery.getByRole("button", { name: "Preview Image 1" });
+  await preview.press("Enter");
+  const dialog = page.getByRole("dialog", { name: "Image preview" });
+  await expect.poll(() => dialog.locator("img").evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(120);
+  expect(hits).toEqual([url]);
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await gallery.getByRole("button", { name: "Preview Image 2" }).click();
+  await expect(dialog).toContainText("Media failed to load");
+  await dialog.getByRole("button", { name: "Retry" }).click();
+  await expect.poll(() => hits.length).toBe(3);
+  await page.keyboard.press("Escape");
+  await row.getByRole("button", { name: "Original record" }).click();
+  await expect(row.locator("pre")).toBeInViewport({ ratio: 0.95 });
+  expect(await row.locator("pre").textContent()).toBe(content);
+  expect(await row.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  const filter = page.getByRole("textbox", { name: "Search this conversation" });
+  await filter.fill("fileid");
+  await filter.press("Enter");
+  await expect(row).toContainText("Match in original");
+  await row.getByRole("button", { name: "Original record" }).click();
+  await expect(row.locator("pre mark")).toBeInViewport();
 });
 
 test("earlier history keeps the same message in view and preserves the exact timestamp cursor", async ({ page }) => {

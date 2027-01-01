@@ -1,5 +1,6 @@
 import type { ReplyCapabilities } from "./models";
 import type { ReasoningEffort } from "./config";
+import type { MessageMedia } from "./chat";
 
 export interface MemoryIndexSyncResult {
   synced: number;
@@ -569,9 +570,12 @@ export interface ConvMessage {
   role: string;
   content: string;
   display_content?: string;
+  /** 仅含服务端可按已有上传接口提供的附件。 */
+  uploads?: Record<string, MessageMedia>;
+  cancelled?: boolean;
   ts_ns: number;
   cursor_ts: string;
-  media?: { media_type: "image" | "voice" | "audio" | "video" | "file"; url: string; caption: string };
+  media?: MessageMedia;
 }
 
 export interface ConvScope {

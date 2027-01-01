@@ -15,7 +15,7 @@ interface HistoryContext {
 
 function isTextReply(message: ChatMessage): boolean {
   return message.role === "assistant" && !message.kind && !message.extension &&
-    (!message.media_type || message.media_type === "text") && !message.url && !message.delivery;
+    (!message.media_type || message.media_type === "text") && !message.attachments?.length && !message.url && !message.delivery;
 }
 
 function mergeHistory(local: ChatMessage[], incoming: ChatHistoryMessage[], mode: HistoryMode): ChatMessage[] {
@@ -36,7 +36,8 @@ function mergeHistory(local: ChatMessage[], incoming: ChatHistoryMessage[], mode
     }
     if (!existing) return message;
     matched.add(existing);
-    const merged: ChatMessage = { ...existing, ...message, content: existing.content };
+    // 正文与附件是同一份展示内容。站内上传回填后整体替换乐观消息里的 Markdown 预览。
+    const merged: ChatMessage = { ...existing, ...message, content: message.attachments?.length ? message.content : existing.content };
     if (!message.delivery && (existing.delivery === "submitting" || existing.delivery === "unknown")) merged.delivery = "submitted";
     return replaceEqualDeep(existing, merged);
   });

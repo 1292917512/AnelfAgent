@@ -40,7 +40,7 @@ export function messageTimeline(messages: readonly ChatMessage[] = [], index: Re
   const groups = new Map<number, FoldEntry>();
   let ts = 0;
   for (const message of messages) {
-    if (message.kind === "tool_summary" || (!message.content && !message.media_type && !message.extension)) continue;
+    if (message.kind === "tool_summary" || (!message.content && !message.media_type && !message.attachments?.length && !message.extension)) continue;
     ts = message.ts ?? ts;
     const fold = message.id != null && index.pivots.size ? index.covering(message.id) : undefined;
     if (!fold) {

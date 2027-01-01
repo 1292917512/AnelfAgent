@@ -1,8 +1,8 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, CalendarDays, MessageCircle, Trash2 } from "lucide-react";
+import { ArrowLeft, CalendarDays, Trash2 } from "lucide-react";
 import { Button, ConfirmDialog, Input } from "@/components/ui";
 import { QueryError } from "@/components/common/AsyncState";
 import { memoryApi } from "@/lib/api";
@@ -42,29 +42,26 @@ export function ConversationReader({ scopeType, scopeId, listHref }: {
       setRemoval(null);
     },
   });
-  const confirmRemoval = (target: number | "all") => { remove.reset(); setRemoval(target); };
+  const { reset } = remove;
+  const confirmRemoval = useCallback((target: number | "all") => { reset(); setRemoval(target); }, [reset]);
   return <section className="flex h-full min-h-0 flex-col">
-    <header className="mb-4 shrink-0 space-y-3">
-      <Link to={listHref} replace className="inline-flex min-h-10 items-center gap-2 text-sm font-medium text-accent"
+    <header className="mb-3 flex shrink-0 items-center gap-2 sm:gap-4">
+      <Link to={listHref} replace aria-label={t("conversationList")} title={t("conversationList")}
+        className="inline-flex min-h-10 min-w-10 shrink-0 items-center justify-center gap-2 rounded-lg text-sm font-medium text-accent hover:bg-accent-subtle sm:px-2"
         onClick={event => {
           if (location.state?.conversationList && event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
             event.preventDefault();
             void navigate(-1);
           }
-        }}><ArrowLeft size={16} />{t("conversationList")}</Link>
-      <div className="flex items-start justify-between gap-3">
-        <div className="flex min-w-0 items-center gap-3">
-          <span className="grid size-11 shrink-0 place-items-center rounded-xl bg-accent-subtle text-accent"><MessageCircle size={22} /></span>
-          <div className="min-w-0">
-            <span className="text-xs text-muted">{t(`archive.scopes.${scopeType}`, { defaultValue: scopeType })}</span>
-            <h1 ref={title} tabIndex={-1} className="break-words text-lg font-semibold tracking-tight text-heading outline-none [overflow-wrap:anywhere] md:text-xl">{scopeId}</h1>
-          </div>
-        </div>
-        <Button variant="ghost" size="sm" aria-label={t("clearConversation")} title={t("clearConversation")}
-          className="shrink-0 hover:text-danger" onClick={() => confirmRemoval("all")}>
-          <Trash2 size={15} /><span className="hidden sm:inline">{t("clearConversation")}</span>
-        </Button>
+        }}><ArrowLeft size={17} /><span className="hidden sm:inline">{t("conversationList")}</span></Link>
+      <div className="min-w-0 flex-1 border-l border-border pl-3 sm:pl-4">
+        <span className="block text-xs text-muted">{t(`archive.scopes.${scopeType}`, { defaultValue: scopeType })}</span>
+        <h1 ref={title} tabIndex={-1} title={scopeId} className="line-clamp-2 text-base font-semibold tracking-tight text-heading outline-none [overflow-wrap:anywhere] md:text-lg">{scopeId}</h1>
       </div>
+      <Button variant="ghost" size="sm" aria-label={t("clearConversation")} title={t("clearConversation")}
+        className="shrink-0 hover:text-danger" onClick={() => confirmRemoval("all")}>
+        <Trash2 size={15} /><span className="hidden sm:inline">{t("clearConversation")}</span>
+      </Button>
     </header>
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-sm">
       <div className="shrink-0 space-y-3 border-b border-border p-3 md:px-5">

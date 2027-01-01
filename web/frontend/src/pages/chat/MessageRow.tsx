@@ -45,7 +45,7 @@ export const MessageRow = memo(function MessageRow({ msg, foldPivot }: { msg: Ch
       <div className={cn("message-content min-w-0", isUser ? "is-user text-right" : "is-assistant text-left")}>
         {msg.media_type && <MediaBubble msg={msg} />}
         {!isUser && msg.extension && <MessageExtension extension={msg.extension} />}
-        {msg.content && (
+        {(msg.content || !!msg.attachments?.length) && (
           <div
             className={cn(
               "message-bubble rounded-2xl px-4 py-3 text-sm leading-relaxed inline-block text-left",
@@ -65,7 +65,10 @@ export const MessageRow = memo(function MessageRow({ msg, foldPivot }: { msg: Ch
                   : <><Volume2 size={10} />{t("voice.spoken")}</>}
               </div>
             )}
-            <Markdown content={msg.content} />
+            {msg.content && <Markdown content={msg.content} />}
+            {!!msg.attachments?.length && <div className="grid min-w-0 gap-2 text-left">
+              {msg.attachments.map((item, index) => <MediaBubble key={index} msg={item} />)}
+            </div>}
           </div>
         )}
         {(msg.timestamp || msg.ts) && (
@@ -77,7 +80,7 @@ export const MessageRow = memo(function MessageRow({ msg, foldPivot }: { msg: Ch
             title={msg.timestamp}
           >
             {isUser && msg.cid && <ReceiptStatus cid={msg.cid} resolved={isFinalReceipt(msg.delivery)} />}
-            {isUser && msg.cid && <button type="button" onClick={() => copyMessageToDraft(msg.cid!)}
+            {isUser && msg.cid && msg.content && <button type="button" onClick={() => copyMessageToDraft(msg.cid!)}
               className="text-muted hover:text-accent" title={t("copyToDraft")} aria-label={t("copyToDraft")}><Copy size={12} /></button>}
             {canFold && (
               <button

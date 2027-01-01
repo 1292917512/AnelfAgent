@@ -47,11 +47,16 @@ export function Lightbox({ open = true, src, alt, onClose }: LightboxProps) {
             className="flex items-center gap-2 px-4 py-3 rounded-md bg-black/60 text-white/80 text-sm"
             onClick={(e) => e.stopPropagation()}
           >
-            <FileWarning size={16} /> {t("mediaLoadFailed")}
+            <FileWarning size={16} className="shrink-0" /> {t("mediaLoadFailed")}
+            <button type="button" onClick={() => setFailed(false)}
+              className="shrink-0 rounded-md border border-white/30 px-3 py-2 text-white hover:bg-white/10">
+              {t("common:retry")}
+            </button>
           </div>
         ) : (
           <img
             src={src}
+            referrerPolicy="no-referrer"
             alt={alt || ""}
             onLoad={() => setLoaded(true)}
             onError={() => setFailed(true)}

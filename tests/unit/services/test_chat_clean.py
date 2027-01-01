@@ -6,6 +6,13 @@ kind 判定与内容完整性不被标签剥离正则破坏。
 
 from __future__ import annotations
 
+from pathlib import Path
+
+import pytest
+
+from agent.messages.media import media_reference
+from core.path import ConfigPaths, upload_url_for
+from core.tags import tag_label
 from services.chat import clean_message_for_display
 
 
@@ -21,6 +28,28 @@ def test_history_preserves_client_message_identity() -> None:
 def test_assistant_content_does_not_claim_a_user_message_identity() -> None:
     result = clean_message_for_display({"role": "assistant", "content": "[message_id:client-id] Done"})
     assert "cid" not in result
+
+
+def test_user_uploads_survive_reload_without_exposing_local_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "uploads"
+    monkeypatch.setattr(ConfigPaths, "UPLOAD_DIR", str(root))
+    path = (root / "image" / "a[1].png").as_posix()
+    image = media_reference("image", path)
+    audio = upload_url_for("audio", "b.mp3")
+    content = "\n".join([
+        tag_label("message_id", "test-id"), "示例", tag_label("file", path),
+        image, media_reference("audio", audio), media_reference("image", "https://example.test/private"),
+    ])
+    result = clean_message_for_display({"role": "user", "content": content})
+    assert result["cid"] == "test-id" and result["content"] == "示例"
+    assert result["attachments"] == [
+        {"media_type": "image", "url": upload_url_for("image", "a[1].png"), "caption": "a[1].png"},
+        {"media_type": "audio", "url": audio, "caption": "b.mp3"},
+    ]
+    assert clean_message_for_display({"role": "user", "content": image})["attachments"] == result["attachments"][:1]
+    for text in ("example: " + image, image + "\nexample", media_reference("image", "/api/other/secret")):
+        assert "attachments" not in clean_message_for_display({"role": "user", "content": text})
+    assert "attachments" not in clean_message_for_display({"role": "assistant", "content": image})
 
 _SUMMARY = (
     "[time:2026年08月03日20时39分22秒][uid:web_user][channel:webui] "

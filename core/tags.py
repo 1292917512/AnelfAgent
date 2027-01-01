@@ -97,13 +97,19 @@ _META_TAG_NAMES = (
 )
 
 
-def strip_message_meta_tags(text: str) -> str:
+def strip_message_meta_tags(text: str, *, prefix_only: bool = False) -> str:
     """移除文本中的消息元数据标签（整段删除，不保留值）。
 
     用于出站文本清洗：LLM 可能模仿对话历史中的标签格式，
     将 [message_id:xxx] 等元数据带进回复内容，发送前需剥离。
-    功能性标签（如 [at_uid:xxx]）不在移除范围。
+    功能性标签（如 [at_uid:xxx]）不在移除范围。只读展示可用 prefix_only
+    仅剥离开头连续的元数据，保留正文中引用的标签示例。
     """
+    if prefix_only:
+        end = 0
+        while (tag := _tag_pattern.match(text, end)) and tag[1] in _META_TAG_NAMES:
+            end = tag.end()
+        return text[end:]
     return _tag_pattern.sub(lambda match: "" if match[1] in _META_TAG_NAMES else match[0], text)
 
 

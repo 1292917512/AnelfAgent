@@ -25,7 +25,9 @@ it("preserves local drafts, media and stable timestamp ties between disjoint fol
     { id: 3, role: "user", content: "", media_type: "image", ts: 10 },
     { id: 4, role: "user", content: "next", ts: 10 },
     { id: 5, role: "assistant", kind: "tool_summary", content: "summary" },
+    { id: 6, role: "user", content: "", attachments: [{ media_type: "image", url: "/api/chat/files/image/a.png", caption: "" }] },
+    { id: 7, role: "user", content: "", attachments: [] },
   ];
   const rows = messageTimeline(messages, indexFolds([fold(1, 1, 2), fold(2, 3, 4)]));
-  expect(rows.map(row => row.key)).toEqual(["fold-1", "msg-unsent-user", "msg-3-user", "fold-2"]);
+  expect(rows.map(row => row.key)).toEqual(["fold-1", "msg-unsent-user", "msg-3-user", "fold-2", "msg-6-user"]);
 });

@@ -21,7 +21,7 @@ from core.log import log
 from core.path import ConfigPaths
 from core.tags import replace_tags, tag_label
 from services._runtime import get_agent_app, get_runtime, is_ready, require_runtime
-from services.file_references import display_reference_tag, expand_file_references
+from services.file_references import display_reference_tag, expand_file_references, message_uploads
 from services.workspace_context import WorkspaceContext, inject_workspace_context
 
 UPLOAD_DIR = Path(ConfigPaths.UPLOAD_DIR).resolve()
@@ -57,6 +57,7 @@ def clean_message_for_display(msg: Dict[str, Any]) -> Dict[str, Any]:
     # 工作区上下文注入块剥离（注入文本不在历史里重复刷屏，只留用户原文）
     from services.workspace_context import strip_workspace_context
     content = strip_workspace_context(content)
+    uploads = message_uploads(content) if msg.get("role") == "user" and not msg.get("media") else {}
     content = strip_message_meta_tags(content)
     content = strip_functional_tags(content)
     # kind 判定先于通用标签剥离：结构化前缀一旦识别即锁定，
@@ -67,11 +68,19 @@ def clean_message_for_display(msg: Dict[str, Any]) -> Dict[str, Any]:
         kind = "tool_summary"
     elif head.startswith(("[系统]", "[执行步骤]")):
         kind = "system_notice"
-    content = replace_tags(content, display_reference_tag).strip()
+
+    def display_tag(key: str, value: str) -> str:
+        if key == "file" and value in uploads:
+            return ""
+        return display_reference_tag(key, value)
+
+    content = replace_tags(content, display_tag).strip()
     result: Dict[str, Any] = {
         "role": msg.get("role", ""),
         "content": content,
     }
+    if uploads:
+        result["attachments"] = list(uploads.values())
     if msg.get("media"):
         media = MediaMessage.model_validate(msg["media"])
         result.update(media.model_dump())
@@ -187,7 +196,9 @@ class ChatService:
             title = "新会话"
             raw_content = s.get("last_user_content")
             if raw_content is not None:
-                title = clean_message_for_display({"content": str(raw_content)})["content"][:40] or "(空消息)"
+                message = clean_message_for_display({"role": "user", "content": str(raw_content)})
+                attachments = message.get("attachments")
+                title = (message["content"] or (attachments[0]["caption"] if attachments else "(空消息)"))[:40]
             chats.append({
                 "chat_id": chat_id,
                 "scope_id": sid,

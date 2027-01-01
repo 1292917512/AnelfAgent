@@ -30,6 +30,9 @@ def test_prefix_tags_do_not_read_metadata_examples_in_body() -> None:
     assert etag_all(text, prefix_only=True) == [("channel", "qq"), ("name", "测试 [uid:other]")]
     assert ("to_me", "1") in etag_all(text)
     assert etag_all("正文 [uid:1]", prefix_only=True) == []
+    assert strip_message_meta_tags(text, prefix_only=True) == "请解释 [to_me:1] 和 [push:notice]"
+    assert strip_message_meta_tags(header + "[file:a][name:b]", prefix_only=True) == "[file:a][name:b]"
+    assert strip_message_meta_tags(text) == "请解释  和 "
 
 
 @pytest.mark.parametrize("key", ["bad key", "key:other", "[key", "key]", "", "key\n"])

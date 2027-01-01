@@ -187,6 +187,8 @@
   "uploadFailed": "上传失败",
   "uploadingFile": "上传中…",
   "imagePreview": "图片预览",
+  "playVideo": "播放视频",
+  "playAudio": "播放音频",
   "zoomIn": "放大图片",
   "zoomOut": "缩小图片"
 }

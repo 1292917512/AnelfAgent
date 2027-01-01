@@ -54,6 +54,12 @@ export interface ToolSummaryData {
   entries: ToolSummaryEntry[];
 }
 
+export interface MessageMedia {
+  media_type: "image" | "voice" | "audio" | "video" | "file";
+  url: string;
+  caption: string;
+}
+
 export interface ChatMessage {
   role: string;
   content: string;
@@ -66,6 +72,7 @@ export interface ChatMessage {
   cid?: string;
   /** 无服务端编号的实时消息仅用于页面渲染的键，不参与回执和历史编号匹配。 */
   localKey?: string;
+  attachments?: MessageMedia[];
   media_type?: string;
   url?: string;
   caption?: string;
@@ -382,6 +389,7 @@ export interface ChatHistoryMessage {
   cid?: string;
   role: string;
   content: string;
+  attachments?: MessageMedia[];
   media_type?: string;
   url?: string;
   caption?: string;

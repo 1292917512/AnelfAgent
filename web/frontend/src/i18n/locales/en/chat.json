@@ -187,6 +187,8 @@
   "uploadFailed": "Upload failed",
   "uploadingFile": "Uploading…",
   "imagePreview": "Image preview",
+  "playVideo": "Play video",
+  "playAudio": "Play audio",
   "zoomIn": "Zoom in",
   "zoomOut": "Zoom out"
 }

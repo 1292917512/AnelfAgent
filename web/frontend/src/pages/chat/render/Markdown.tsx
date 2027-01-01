@@ -1,15 +1,18 @@
-import { Children, createElement, isValidElement, lazy, memo, Suspense, useEffect, useMemo, useState, type ReactNode } from "react";
+import { Children, createContext, createElement, isValidElement, lazy, memo, Suspense, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import type { Components, ExtraProps } from "react-markdown";
-import { Check, Copy, ExternalLink, Link2 } from "lucide-react";
+import { Check, Copy, ExternalLink, Image, Link2 } from "lucide-react";
 import { useLightbox } from "./Lightbox";
 import { highlightCode } from "@/lib/shiki";
 import { useCopyFeedback } from "@/hooks/useCopyFeedback";
 import { useInViewport } from "@/lib/useInViewport";
 import { resolveDocumentReference } from "@/lib/file-reference";
+import { mediaSource } from "@/lib/media-source";
 import type { WorkspaceFileRef } from "@/lib/workspace-file";
 import { FileReferenceLink } from "./FileReferenceLink";
 
 const MarkdownDocument = lazy(() => import("./MarkdownDocument"));
+/** 链接内的图片是链接的内容，点击只走外层链接。 */
+const InsideLink = createContext(false);
 
 /** 仅放行无标记的单行段落。链接、转义、缩进、列表及结构化标签都交给 GFM。 */
 function plainParagraphs(content: string): string[] | null {
@@ -36,10 +39,12 @@ function domainOf(href: string): string {
 }
 
 /** 链接卡片：favicon + 域名 + 新窗口打开 */
-function LinkCard({ href, children, fileBase }: { href?: string; children?: ReactNode; fileBase?: WorkspaceFileRef }) {
+function LinkCard({ href, children, fileBase, deferExternalMedia }: {
+  href?: string; children?: ReactNode; fileBase?: WorkspaceFileRef; deferExternalMedia?: boolean;
+}) {
   const [faviconFailed, setFaviconFailed] = useState(false);
   const url = href || "";
-  const domain = domainOf(url);
+  const domain = deferExternalMedia ? "" : domainOf(url);
   const isExternal = /^https?:\/\//.test(url);
   const reference = resolveDocumentReference(url, fileBase);
   if (reference) return <FileReferenceLink reference={reference}>{children}</FileReferenceLink>;
@@ -134,10 +139,12 @@ interface MarkdownProps {
   renderText?: (text: string) => ReactNode;
   fileBase?: WorkspaceFileRef;
   live?: boolean;
+  /** 浏览历史时不为外链请求图标，站外图片由读者主动打开。 */
+  deferExternalMedia?: boolean;
 }
 
 /** 统一 Markdown 渲染：GFM + 代码高亮 + 链接卡片 + 图片灯箱（memo：content 稳定时不重解析） */
-export const Markdown = memo(function Markdown({ content, renderText, fileBase, live = false }: MarkdownProps) {
+export const Markdown = memo(function Markdown({ content, renderText, fileBase, live = false, deferExternalMedia }: MarkdownProps) {
   const { lightbox, openLightbox } = useLightbox();
   const paragraphs = useMemo(() => plainParagraphs(content), [content]);
   const components = useMemo<Components>(() => {
@@ -155,7 +162,9 @@ export const Markdown = memo(function Markdown({ content, renderText, fileBase, 
       td: ({ children }) => <td>{text(children)}</td>,
       th: ({ children }) => <th>{text(children)}</th>,
       table: ({ children }) => <div className="markdown-table"><table>{children}</table></div>,
-      a: ({ href, children }) => <LinkCard href={href} fileBase={fileBase}>{text(children)}</LinkCard>,
+      a: ({ href, children }) => <InsideLink.Provider value>
+        <LinkCard href={href} fileBase={fileBase} deferExternalMedia={deferExternalMedia}>{text(children)}</LinkCard>
+      </InsideLink.Provider>,
       pre: ({ children }) => {
         // react-markdown 将代码块渲染为 pre > code
         const child = Array.isArray(children) ? children[0] : children;
@@ -164,17 +173,23 @@ export const Markdown = memo(function Markdown({ content, renderText, fileBase, 
         }
         return <pre>{children}</pre>;
       },
-      img: ({ src, alt }) => (
-        <img
-          src={src}
-          alt={alt || ""}
-          loading="lazy"
-          onClick={() => typeof src === "string" && openLightbox(src, alt)}
-          className="cursor-zoom-in hover:opacity-90 transition-opacity"
-        />
-      ),
+      img: function MarkdownImage({ src, alt }) {
+        const linked = useContext(InsideLink);
+        if (deferExternalMedia) {
+          const { url, host } = mediaSource(src ?? "");
+          if (!url) return <span>{alt}</span>;
+          if (host && linked) return <span>{alt || host}</span>;
+          if (host) return <button type="button" className="inline-flex max-w-full items-center gap-1 rounded-md bg-elevated px-2 py-1 text-accent"
+            onClick={() => openLightbox(url, alt)}>
+            <Image size={14} className="shrink-0" /><span className="truncate">{alt ? alt + " · " : ""}{host}</span>
+          </button>;
+        }
+        return <img src={src} alt={alt || ""} loading="lazy" referrerPolicy="no-referrer"
+          onClick={linked ? undefined : () => typeof src === "string" && openLightbox(src, alt)}
+          className={linked ? undefined : "cursor-zoom-in hover:opacity-90 transition-opacity"} />;
+      },
     };
-  }, [renderText, fileBase, live, openLightbox]);
+  }, [renderText, fileBase, live, deferExternalMedia, openLightbox]);
 
   return (
     <div

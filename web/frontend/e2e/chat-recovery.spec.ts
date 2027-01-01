@@ -27,6 +27,31 @@ test("a delivered image stays visible after history catch-up and a full page rel
   await page.screenshot({ path: test.info().outputPath("persisted-media.png") });
 });
 
+test("uploaded user media survives history loading and allows a failed image to retry", async ({ page }) => {
+  await installEventStream(page);
+  const url = "/api/chat/files/image/photo.png";
+  let attempts = 0;
+  await page.route("**/api/chat/files/image/photo.png", route => route.fulfill(++attempts === 1 ? { status: 404 } : {
+    contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="90" height="80"></svg>',
+  }));
+  await page.route("**/api/chat/history*", route => route.fulfill({ json: [{
+    id: 8, role: "user", content: "", ts: Date.now() / 1000,
+    attachments: [{ media_type: "image", url, caption: "Photo" },
+      { media_type: "file", url: "/api/chat/files/file/a.txt", caption: "Source.txt" }],
+  }] }));
+  await page.goto("/webui/");
+  await openWebChat(page);
+  const row = page.locator('[data-message-key="msg-8-user"]');
+  await expect(row.getByRole("link", { name: "Source.txt" })).toHaveAttribute("href", "/api/chat/files/file/a.txt");
+  await row.getByRole("button", { name: "Retry" }).click();
+  await expect.poll(() => row.locator("img").evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(90);
+  expect(attempts).toBe(2);
+  await page.reload();
+  await openWebChat(page);
+  await expect(row.getByRole("button", { name: "Photo" })).toBeVisible();
+  await expect(row.locator("img")).toHaveCount(1);
+});
+
 test("long user and assistant messages stay fully readable with code highlighted on scroll", async ({ page, context }, info) => {
   await installEventStream(page);
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);

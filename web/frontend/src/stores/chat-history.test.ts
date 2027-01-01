@@ -219,6 +219,18 @@ it("releases persisted history without discarding local state and aborts the pen
   expect(buckets.A?.messages).toHaveLength(0);
 });
 
+it("reconciles an optimistic image with the persisted attachments exactly once", async () => {
+  const item = { media_type: "image" as const, url: "/api/chat/files/image/test.png", caption: "test.png" };
+  buckets.A!.messages.push({ role: "user", content: "Check\n![image](" + item.url + ")", cid: "picture", delivery: "submitting" });
+  vi.mocked(chatApi.history).mockResolvedValueOnce(response([
+    { role: "user", id: 41, cid: "picture", content: "Check", attachments: [item] },
+  ]));
+  await makeHistory().load();
+  expect(buckets.A?.messages).toEqual([expect.objectContaining({
+    id: 41, content: "Check", attachments: [item], delivery: "submitted",
+  })]);
+});
+
 it("keeps the server cancellation when a lost send is reconciled by client id", async () => {
   buckets.A!.messages.push({ role: "user", content: "A", cid: "first", delivery: "unknown" });
   vi.mocked(chatApi.history).mockResolvedValueOnce(response([

@@ -28,6 +28,7 @@ from core.log import log
 from core.tags import strip_message_meta_tags
 from core.text_passage import select_passage
 from services._runtime import require_runtime
+from services.file_references import message_uploads
 from services.workspace_context import strip_workspace_context
 
 _DOC_PREFIX = "uploads/docs/"
@@ -435,7 +436,7 @@ class MemoryService:
         for scope in scopes:
             if "preview" in scope:
                 raw = scope["preview"]
-                preview = strip_message_meta_tags(raw).strip()
+                preview = strip_message_meta_tags(raw, prefix_only=True).strip()
                 scope["preview"] = raw if needle and needle in raw.casefold() and needle not in preview.casefold() else preview
         return scopes
 
@@ -471,9 +472,11 @@ class MemoryService:
             # JSON 数字在浏览器中无法无损表示纳秒游标；原时间字段仍供展示和旧调用方使用。
             row["cursor_ts"] = str(row["ts_ns"])
             content = row["content"]
-            display = strip_message_meta_tags(strip_workspace_context(content))
+            display = strip_workspace_context(strip_message_meta_tags(content, prefix_only=True))
             if display != content:
                 row["display_content"] = display
+            if uploads := message_uploads(display):
+                row["uploads"] = uploads
         return rows
 
     async def delete_conv(self, row_id: int) -> None:

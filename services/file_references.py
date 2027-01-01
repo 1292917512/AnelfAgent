@@ -8,10 +8,50 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import TypedDict
 from urllib.parse import quote, unquote
 
-from core.tags import tag_label
+from core.path import parse_upload_url, upload_path_to_url, upload_url_for
+from core.tags import etag_all, strip_functional_tags, tag_label
 from services.workspace import WorkspaceError, WorkspaceService
+
+
+class UploadedMedia(TypedDict):
+    """已存在的上传资源在历史消息中的展示字段。"""
+
+    media_type: str
+    url: str
+    caption: str
+
+
+def message_uploads(text: str) -> dict[str, UploadedMedia]:
+    """将消息尾部的站内附件映射到已有上传接口，不读取、转存或下载文件。"""
+    uploads: dict[str, UploadedMedia] = {}
+    if "[media_" not in text:
+        return uploads
+    lines = text.rstrip().split("\n")
+    start = len(lines)
+    while start and lines[start - 1].startswith(("[media_type:", "[media_file:")):
+        start -= 1
+    for line in lines[start:]:
+        if strip_functional_tags(line).strip():
+            continue
+        for key, source in etag_all(line):
+            if key == "media_file":
+                _, _, source = source.partition(":")
+            elif key != "media_path":
+                continue
+            parsed = parse_upload_url(source)
+            if not parsed and Path(source).is_absolute() and (url := upload_path_to_url(source)):
+                parsed = parse_upload_url(url)
+            if not parsed or parsed[0] not in {"image", "audio", "video", "file"}:
+                continue
+            kind, filename = parsed
+            # 上传时添加的毫秒时间戳只用于区分存储路径。
+            caption = re.sub(r"^\d{13}_(?=.)", "", filename)
+            uploads[source] = {"media_type": kind, "url": upload_url_for(kind, filename), "caption": caption}
+    return uploads
+
 
 _LINK_OR_CODE = re.compile(
     r"(?P<code>"
